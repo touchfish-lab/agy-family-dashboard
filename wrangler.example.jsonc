@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agy-family-dashboard",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2025-04-01",
+  "assets": {
+    "directory": "apps/web/dist",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "agy-family-dashboard",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "PUBLIC_BASE_URL": "https://agy-family.example.com"
+  }
+}

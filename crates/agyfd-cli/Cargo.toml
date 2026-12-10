@@ -1,0 +1,23 @@
+[package]
+name = "agyfd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agyfd"
+path = "src/main.rs"
+
+[dependencies]
+agyfd-core = { path = "../agyfd-core" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+fs2.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

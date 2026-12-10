@@ -1,0 +1,21 @@
+{
+  "name": "agy-family-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev:node": "pnpm --filter @agyfd/server-node dev",
+    "dev:web": "pnpm --filter @agyfd/web dev",
+    "build": "pnpm --filter @agyfd/server-core build && pnpm --filter @agyfd/server-node build && pnpm --filter @agyfd/worker build && pnpm --filter @agyfd/web build",
+    "test": "pnpm --filter @agyfd/server-core test && pnpm --filter @agyfd/server-node test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

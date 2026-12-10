@@ -1,0 +1,15 @@
+services:
+  agy-family-dashboard:
+    build: .
+    container_name: agy-family-dashboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      AGYFD_DB_PATH: "/data/agyfd.db"
+      AGYFD_ADMIN_KEY: "${AGYFD_ADMIN_KEY:?Please set AGYFD_ADMIN_KEY in .env}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:8787}"
+    volumes:
+      - ./data:/data
