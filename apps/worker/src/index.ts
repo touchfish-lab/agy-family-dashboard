@@ -7,6 +7,8 @@ export interface Env {
   AGYFD_ADMIN_KEY: string;
   PUBLIC_BASE_URL?: string;
   TRUST_CF_ACCESS_HEADER?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
   ASSETS?: Fetcher;
 }
 
@@ -56,7 +58,7 @@ class D1SqlDriver implements SqlDriver {
 const appCache = new WeakMap<D1Database, { key: string; app: ServerApp }>();
 
 function getOrCreateApp(env: Env): ServerApp {
-  const cacheKey = `${env.AGYFD_ADMIN_KEY ?? ''}|${env.PUBLIC_BASE_URL ?? ''}|${env.TRUST_CF_ACCESS_HEADER ?? ''}`;
+  const cacheKey = `${env.AGYFD_ADMIN_KEY ?? ''}|${env.PUBLIC_BASE_URL ?? ''}|${env.TRUST_CF_ACCESS_HEADER ?? ''}|${env.CF_ACCESS_TEAM_DOMAIN ?? ''}|${env.CF_ACCESS_AUD ?? ''}`;
   const cached = appCache.get(env.DB);
   if (cached && cached.key === cacheKey) {
     return cached.app;
@@ -67,6 +69,8 @@ function getOrCreateApp(env: Env): ServerApp {
     adminKey: env.AGYFD_ADMIN_KEY ?? '',
     publicBaseUrl: env.PUBLIC_BASE_URL,
     trustCfAccessHeader: env.TRUST_CF_ACCESS_HEADER === 'true',
+    cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+    cfAccessAud: env.CF_ACCESS_AUD,
   });
   appCache.set(env.DB, { key: cacheKey, app });
   return app;

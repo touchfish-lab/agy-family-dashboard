@@ -8,6 +8,10 @@ JOIN_URI=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --join)
+      if [ "$#" -lt 2 ]; then
+        echo "Missing value for --join" >&2
+        exit 1
+      fi
       JOIN_URI="$2"
       shift 2
       ;;
@@ -41,20 +45,23 @@ SHA_URL="$BASE_URL/$TARGET.sha256"
 echo "Downloading $URL ..."
 curl -fsSL "$URL" -o "$TMP_DIR/$TARGET"
 
-if curl -fsSL "$SHA_URL" -o "$TMP_DIR/$TARGET.sha256" 2>/dev/null; then
-  echo "Verifying SHA-256 checksum ..."
-  EXPECTED="$(awk '{print $1}' "$TMP_DIR/$TARGET.sha256")"
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "$TMP_DIR/$TARGET" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "$TMP_DIR/$TARGET" | awk '{print $1}')"
-  else
-    ACTUAL=""
-  fi
-  if [ -n "$ACTUAL" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
-    echo "Checksum mismatch! expected=$EXPECTED actual=$ACTUAL" >&2
-    exit 1
-  fi
+echo "Verifying SHA-256 checksum ..."
+if ! curl -fsSL "$SHA_URL" -o "$TMP_DIR/$TARGET.sha256"; then
+  echo "Checksum sidecar unavailable; refusing to install an unverified binary" >&2
+  exit 1
+fi
+EXPECTED="$(awk '{print $1}' "$TMP_DIR/$TARGET.sha256")"
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMP_DIR/$TARGET" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "$TMP_DIR/$TARGET" | awk '{print $1}')"
+else
+  echo "No SHA-256 utility found; refusing to install an unverified binary" >&2
+  exit 1
+fi
+if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+  echo "Checksum mismatch! expected=$EXPECTED actual=$ACTUAL" >&2
+  exit 1
 fi
 
 chmod +x "$TMP_DIR/$TARGET"

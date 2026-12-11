@@ -28,6 +28,9 @@ impl LocalLedger {
             }
         }
         let conn = Connection::open(db_path)?;
+        // The ledger holds the device HMAC secret, auth config and sync queue; never leave it
+        // world-readable (Rust's Connection::open uses the process umask, often 0644).
+        crate::privacy::config_private_file(db_path);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         let ledger = Self { conn };
@@ -124,8 +127,14 @@ impl LocalLedger {
         let mut bytes = [0u8; 32];
         rand::rng().fill(&mut bytes);
         let secret = hex::encode(bytes);
-        self.set_kv("device_hmac_secret", &secret)?;
-        Ok(secret)
+        // Atomic first-writer-wins: two concurrent processes (Stop hook / scheduler) must not
+        // compute different secrets and silently fork the anonymous session odometer namespace.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO kv_state (key, value) VALUES ('device_hmac_secret', ?1)",
+            params![secret],
+        )?;
+        self.get_kv("device_hmac_secret")?
+            .ok_or_else(|| anyhow::anyhow!("failed to persist device_hmac_secret"))
     }
 
     pub fn get_join_baseline_at(&self) -> Result<Option<i64>> {
@@ -435,7 +444,14 @@ impl LocalLedger {
         Ok(id)
     }
 
+    /// Returns the 20 oldest-due queued payloads, and drops entries that have exceeded
+    /// `MAX_QUEUE_ATTEMPTS` so one permanently rejected payload cannot stall the drain loop.
     pub fn due_queued_payloads(&self, now_sec: i64) -> Result<Vec<(i64, String, u32)>> {
+        const MAX_QUEUE_ATTEMPTS: u32 = 48; // >= 24h of 30m backoff
+        self.conn.execute(
+            "DELETE FROM sync_queue WHERE attempts >= ?1",
+            params![MAX_QUEUE_ATTEMPTS as i64],
+        )?;
         let mut stmt = self.conn.prepare(
             "SELECT id, payload_json, attempts FROM sync_queue WHERE next_retry_at <= ?1 ORDER BY id ASC LIMIT 20",
         )?;

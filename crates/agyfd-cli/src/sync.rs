@@ -17,6 +17,32 @@ use crate::probe::{probe_quota_and_account, resolve_account_state};
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Device tokens and invite codes must never travel over plaintext HTTP. Local development over
+/// loopback is allowed explicitly so `?demo=1` / local self-hosting stays usable.
+pub fn require_https(url: &str) -> Result<()> {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        bail!("invalid server URL");
+    };
+    if parsed.scheme() == "https" {
+        return Ok(());
+    }
+    if parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1"))
+    {
+        return Ok(());
+    }
+    bail!("refusing to send device credentials over plaintext HTTP (use https://)");
+}
+
+/// Strict outbound identifier allowlist. Mirrors the server-side `safeIdentifier` and guarantees
+/// that strings decoded from local protobuf/JSON cannot leak prompts, paths or emails in JSON.
+pub fn safe_outbound_id(v: &str, max_len: usize) -> String {
+    v.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        .take(max_len)
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JoinResponse {
     pub device_id: String,
@@ -33,11 +59,22 @@ pub struct SyncResponse {
     #[serde(default)]
     #[allow(dead_code)]
     pub accepted_buckets: usize,
+    /// Exact (bucket_15m, model_id, context_tier) keys the server persisted. The client must
+    /// clear ONLY these from its dirty queue (never infer from `accepted_buckets` or HTTP 200).
+    #[serde(default)]
+    pub acknowledged_buckets: Option<Vec<AcknowledgedBucket>>,
     pub guardrail: Option<CachedGuardrail>,
     pub family_salt: Option<String>,
     pub family_email_hmacs: Option<Vec<String>>,
     pub unknown_account_policy: Option<String>,
     pub pending_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AcknowledgedBucket {
+    pub bucket_15m: i64,
+    pub model_id: String,
+    pub context_tier: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,9 +140,12 @@ pub fn execute_join(
 ) -> Result<ClientConfig> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
+        // Never replay the persistent device token / one-time invite code to a redirect target.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let url = format!("{}/api/v1/join", server_url.trim_end_matches('/'));
+    require_https(&url)?;
     let resp = client
         .post(&url)
         .json(&JoinRequest {
@@ -238,7 +278,7 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
     let dirty_buckets = ledger.load_dirty_buckets()?;
     let odometers = ledger.load_recent_odometers(now_sec - 86_400)?;
 
-    let payload = SyncPayload {
+    let mut payload = SyncPayload {
         client_version: CLIENT_VERSION.to_string(),
         platform: current_platform().to_string(),
         sent_at: now_sec,
@@ -250,6 +290,8 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         quota_snapshots: probe.quotas,
         parser_health: health,
     };
+    // Enforce the strict outbound allowlist on every string channel right before transmission.
+    agyfd_core::types::sanitize_outbound_payload(&mut payload);
 
     if dry_run {
         return Ok(payload);
@@ -259,6 +301,8 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
+        // A 30x must never replay the Bearer token + whole payload to another host.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     // Drain any previously queued offline transient payloads (e.g. quota snapshots) first.
@@ -305,7 +349,23 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
     let body = serde_json::to_string(&payload)?;
     match send_raw_sync(&client, &cfg, &body) {
         Ok(sr) => {
-            ledger.clear_dirty_buckets(&dirty_buckets)?;
+            // Only clear buckets the server explicitly confirmed. Older servers (without
+            // acknowledged_buckets) can only safely clear when the whole batch was accepted.
+            let ack = sr.acknowledged_buckets.clone();
+            if let Some(keys) = ack {
+                let acked: std::collections::BTreeSet<(i64, &str, &str)> = keys
+                    .iter()
+                    .map(|k| (k.bucket_15m, k.model_id.as_str(), k.context_tier.as_str()))
+                    .collect();
+                let confirmed: Vec<_> = dirty_buckets
+                    .iter()
+                    .filter(|b| acked.contains(&(b.bucket_15m, b.model_id.as_str(), b.context_tier.as_str())))
+                    .cloned()
+                    .collect();
+                ledger.clear_dirty_buckets(&confirmed)?;
+            } else if sr.accepted_buckets == dirty_buckets.len() {
+                ledger.clear_dirty_buckets(&dirty_buckets)?;
+            }
             apply_sync_response(&mut cfg, &ledger, sr)?;
         }
         Err(SyncError::UpgradeRequired(msg)) => {
@@ -335,6 +395,11 @@ fn send_raw_sync(
     json_body: &str,
 ) -> std::result::Result<SyncResponse, SyncError> {
     let url = format!("{}/api/v1/sync", cfg.server_url);
+    if require_https(&url).is_err() {
+        return Err(SyncError::Permanent(format!(
+            "refusing to send device credentials over plaintext HTTP: {url}"
+        )));
+    }
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", cfg.device_token))
@@ -407,8 +472,10 @@ pub fn request_open_url() -> Result<String> {
     let cfg = ClientConfig::load()?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!("{}/api/v1/auth/open-ticket", cfg.server_url);
+    require_https(&url)?;
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", cfg.device_token))

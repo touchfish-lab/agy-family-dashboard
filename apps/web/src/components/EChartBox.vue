@@ -9,6 +9,7 @@ const props = defineProps<{
 
 const el = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
+let observer: ResizeObserver | null = null;
 
 function initChart() {
   if (!el.value) return;
@@ -30,13 +31,21 @@ const onResize = () => chart?.resize();
 onMounted(() => {
   initChart();
   window.addEventListener('resize', onResize);
+  if (typeof ResizeObserver !== 'undefined' && el.value) {
+    observer = new ResizeObserver(() => chart?.resize());
+    observer.observe(el.value);
+  }
 });
 
 watch(() => props.theme, initChart);
-watch(() => props.option, updateOption, { deep: true });
+// Options are replaced wholesale on each data load, so a shallow watch is sufficient and
+// avoids re-rendering the whole chart on every nested mutation.
+watch(() => props.option, updateOption);
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);
+  observer?.disconnect();
+  observer = null;
   chart?.dispose();
 });
 </script>

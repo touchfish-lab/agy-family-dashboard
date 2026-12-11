@@ -4,7 +4,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 
 import type { SqlDriver } from './db.js';
-import { emailHmacHex, randomTokenHex, sha256Hex, timingSafeEqualStr } from './crypto.js';
+import { emailHmacHex, randomTokenHex, sha256Hex, timingSafeEqualStr, verifyCfAccessJwt } from './crypto.js';
 import { initializeSchema } from './schema.js';
 import {
   computeCostMicroUsd,
@@ -35,6 +35,10 @@ export interface ServerAppOptions {
    * Cf-Access-* headers and injects verified ones). Disabled by default to prevent header spoofing.
    */
   trustCfAccessHeader?: boolean;
+  /** Cloudflare Access team domain (`<team>.cloudflareaccess.com`) — required when trusting headers. */
+  cfAccessTeamDomain?: string;
+  /** Cloudflare Access Application Audience (AUD) tag — required when trusting headers. */
+  cfAccessAud?: string;
 }
 
 interface DeviceAuth {
@@ -59,9 +63,47 @@ function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function safeNonNegInt(v: unknown): number {
+// Bounds every untrusted numeric token/count. Prevents Infinity/NaN costs, SQLite integer
+// overflow and i64 decode failures on the client, while still allowing huge legitimate usage.
+const MAX_TOKEN_COUNT = 9_000_000_000_000_000; // < Number.MAX_SAFE_INTEGER / 1000
+export function safeNonNegInt(v: unknown): number {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return 0;
-  return Math.floor(v);
+  return Math.min(MAX_TOKEN_COUNT, Math.floor(v));
+}
+
+// Sanitizes free-form identifiers that leave a device. Only [A-Za-z0-9._:-] is allowed, so
+// decoded protobuf/JSON strings can never carry prompts, paths, emails or control characters.
+export function safeIdentifier(v: unknown, maxLen: number): string {
+  if (typeof v !== 'string') return '';
+  return v.trim().replace(/[^A-Za-z0-9._:-]/g, '').slice(0, maxLen);
+}
+
+export function safeVersion(v: unknown): string {
+  if (typeof v !== 'string') return '0.0.0';
+  return /^\d{1,4}(\.\d{1,6}){0,3}[A-Za-z0-9.+-]*$/.test(v) ? v.slice(0, 64) : '0.0.0';
+}
+
+const MAX_REQUEST_BYTES = 1_000_000;
+const RATE_WINDOW_SEC = 60;
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+/** Best-effort per-isolate limiter for unauthenticated / credential-bearing endpoints. */
+function rateLimited(key: string, limit: number): boolean {
+  const now = Math.floor(Date.now() / 1000);
+  if (rateBuckets.size > 4096) {
+    for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+  }
+  const entry = rateBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_SEC });
+    return false;
+  }
+  entry.count++;
+  return entry.count > limit;
+}
+
+function clientIp(c: Context): string {
+  return c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown';
 }
 
 export function createApp(opts: ServerAppOptions): Hono {
@@ -101,6 +143,31 @@ export function createApp(opts: ServerAppOptions): Hono {
       allowHeaders: ['Authorization', 'Content-Type', 'X-Admin-Key', 'X-Agyfd-Client-Version'],
     }),
   );
+  app.use('/api/*', async (c, next) => {
+    // Bound request bodies before c.req.json() buffers them (container has a 384MB cap).
+    if (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'PATCH') {
+      const len = Number(c.req.header('Content-Length') ?? 0);
+      if (len > MAX_REQUEST_BYTES) return c.json({ error: 'request body too large' }, 413);
+      // Unauthenticated credential endpoints get a strict per-IP limit against brute force.
+      if (c.req.path === '/api/v1/join' || c.req.path === '/api/v1/auth/admin-login') {
+        if (rateLimited(`${c.req.path}:${clientIp(c)}`, 10)) {
+          return c.json({ error: 'too many requests' }, 429);
+        }
+      }
+    }
+    // Cookie-authenticated state-changing requests must originate from our own origin (or be
+    // non-browser clients without an Origin header). Reflecting arbitrary localhost origins
+    // with credentials:true otherwise enables CSRF from any page on a local port.
+    if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && c.req.method !== 'OPTIONS') {
+      const origin = c.req.header('Origin');
+      if (origin) {
+        const requestOrigin = new URL(c.req.url).origin;
+        const allowed = origin === requestOrigin || (publicOrigin !== null && origin === publicOrigin);
+        if (!allowed) return c.json({ error: 'cross-origin request rejected' }, 403);
+      }
+    }
+    await next();
+  });
   app.use('/api/*', async (_c, next) => {
     await ensureSchema();
     await next();
@@ -130,20 +197,24 @@ export function createApp(opts: ServerAppOptions): Hono {
       return { role: 'admin', member_id: null };
     }
 
-    // Optional Cloudflare Access email header support (STRICTLY opt-in via trustCfAccessHeader)
-    const cfEmail = trustCfAccess ? c.req.header('Cf-Access-Authenticated-User-Email') : undefined;
+    // Optional Cloudflare Access support (STRICTLY opt-in). The JWT MUST be cryptographically
+    // verified against the team's JWKS; the email header alone is never trusted, and the verified
+    // JWT email is used instead of the spoofable header.
     const cfJwt = trustCfAccess ? c.req.header('Cf-Access-Jwt-Assertion') : undefined;
-    if (cfEmail && cfJwt) {
+    const cfEmail = trustCfAccess && opts.cfAccessTeamDomain && opts.cfAccessAud
+      ? await verifyCfAccessJwt(cfJwt ?? '', opts.cfAccessTeamDomain, opts.cfAccessAud)
+      : null;
+    if (cfEmail) {
       const saltRow = await db.queryOne<{ value: string }>(
         `SELECT value FROM system_settings WHERE key = 'family_salt'`,
       );
       if (saltRow) {
         const h = await emailHmacHex(saltRow.value, cfEmail);
-        const member = await db.queryOne<{ id: string; role: 'admin' | 'member' }>(
-          `SELECT id, role FROM members WHERE email_hmac = ? AND status != 'revoked'`,
+        const member = await db.queryOne<{ id: string; role: 'admin' | 'member'; status: string }>(
+          `SELECT id, role, status FROM members WHERE email_hmac = ?`,
           [h],
         );
-        if (member) {
+        if (member && member.status !== 'revoked') {
           return { role: member.role, member_id: member.id };
         }
       }
@@ -153,11 +224,19 @@ export function createApp(opts: ServerAppOptions): Hono {
     if (sessionCookie) {
       const now = Math.floor(Date.now() / 1000);
       const sessHash = await sha256Hex(sessionCookie);
-      const sess = await db.queryOne<{ member_id: string | null; role: 'admin' | 'member' }>(
-        `SELECT member_id, role FROM auth_sessions WHERE session_sha256 = ? AND expires_at > ?`,
+      const sess = await db.queryOne<{
+        member_id: string | null;
+        role: 'admin' | 'member';
+        status: string | null;
+      }>(
+        `SELECT s.member_id, s.role, m.status
+         FROM auth_sessions s
+         LEFT JOIN members m ON m.id = s.member_id
+         WHERE s.session_sha256 = ? AND s.expires_at > ?`,
         [sessHash, now],
       );
-      if (sess) {
+      // A revoked member's already-issued 7-day cookie must stop working immediately.
+      if (sess && (sess.member_id === null || sess.status === 'active' || sess.status === 'paused')) {
         return { role: sess.role, member_id: sess.member_id };
       }
     }
@@ -318,7 +397,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     const minVerRow = await db.queryOne<{ value: string }>(
       `SELECT value FROM system_settings WHERE key = 'min_client_version'`,
     );
-    const clientVer = body.client_version ?? c.req.header('X-Agyfd-Client-Version') ?? '0.0.0';
+    const clientVer = safeVersion(body.client_version ?? c.req.header('X-Agyfd-Client-Version'));
     if (minVerRow && compareSemver(clientVer, minVerRow.value) < 0) {
       return c.json(
         {
@@ -332,9 +411,14 @@ export function createApp(opts: ServerAppOptions): Hono {
 
     const now = Math.floor(Date.now() / 1000);
     const statements = [];
-    const buckets = Array.isArray(body.buckets) ? body.buckets.slice(0, 500) : [];
+    const externalExempt = body.account_mode === 'external_exempt';
+    const buckets = Array.isArray(body.buckets) && !externalExempt ? body.buckets.slice(0, 500) : [];
     const odometers = Array.isArray(body.session_odometers) ? body.session_odometers.slice(0, 500) : [];
     const quotaSnaps = Array.isArray(body.quota_snapshots) ? body.quota_snapshots.slice(0, 50) : [];
+    // Keys the client is allowed to drop from its dirty queue. Only buckets that were actually
+    // written (or confirmed identical to the stored high-water mark) are acknowledged, so the
+    // 500-bucket batch cap and per-bucket validation can never silently lose usage.
+    const acknowledged: Array<{ bucket_15m: number; model_id: string; context_tier: string }> = [];
 
     // Upsert 15m buckets with monotonic token protection + server-side unified pricing
     for (const b of buckets) {
@@ -350,8 +434,10 @@ export function createApp(opts: ServerAppOptions): Hono {
         continue;
       }
       const bucket15m = Math.floor(b.bucket_15m / 900) * 900;
-      const modelId = b.model_id.trim().slice(0, 128);
+      const modelId = safeIdentifier(b.model_id, 128);
+      if (!modelId) continue;
       const tier = b.context_tier === 'gt200k' ? 'gt200k' : 'standard';
+      const ack = () => acknowledged.push({ bucket_15m: bucket15m, model_id: modelId, context_tier: tier });
       const rule = await findPricingRule(db, modelId, bucket15m);
 
       // Compute cost from merged max tokens so server cost ALWAYS reflects server pricing rules
@@ -389,6 +475,7 @@ export function createApp(opts: ServerAppOptions): Hono {
         prev.thinking_tokens === merged.thinking_tokens &&
         prev.output_tokens === merged.output_tokens
       ) {
+        ack();
         continue;
       }
 
@@ -427,15 +514,17 @@ export function createApp(opts: ServerAppOptions): Hono {
           now,
         ],
       });
+      ack();
     }
 
     // Track session odometers & detect bulk session.wipe
     let newlyWiped = 0;
     for (const odo of odometers) {
-      if (!odo || typeof odo.session_hmac !== 'string' || !odo.session_hmac) continue;
+      const sessionHmac = safeIdentifier(odo?.session_hmac, 128);
+      if (!sessionHmac) continue;
       const prev = await db.queryOne<{ active_on_disk: number }>(
         `SELECT active_on_disk FROM session_odometers WHERE device_id = ? AND session_hmac = ?`,
-        [auth.device_id, odo.session_hmac],
+        [auth.device_id, sessionHmac],
       );
       if (prev && prev.active_on_disk === 1 && !odo.active_on_disk) {
         newlyWiped++;
@@ -452,7 +541,7 @@ export function createApp(opts: ServerAppOptions): Hono {
           last_seen_at = excluded.last_seen_at`,
         params: [
           auth.device_id,
-          odo.session_hmac.slice(0, 128),
+          sessionHmac,
           safeNonNegInt(odo.max_step_count),
           safeNonNegInt(odo.max_total_tokens),
           odo.active_on_disk ? 1 : 0,
@@ -491,7 +580,18 @@ export function createApp(opts: ServerAppOptions): Hono {
           auth.member_id,
           auth.device_id,
           `设备 ${auth.device_name} 出现解析异常 (errors=${parseErrs}, zero_turns=${zeroTurns})，可能因 Antigravity 格式更新`,
-          JSON.stringify(body.parser_health ?? {}),
+          JSON.stringify({
+            parse_error_count: parseErrs,
+            zero_token_turns: zeroTurns,
+            scanned_dbs: safeNonNegInt(body.parser_health?.scanned_dbs),
+            unknown_models: Array.isArray(body.parser_health?.unknown_models)
+              ? body.parser_health!.unknown_models!
+                  .filter((s): s is string => typeof s === 'string')
+                  .map((s) => safeIdentifier(s, 128))
+                  .filter(Boolean)
+                  .slice(0, 50)
+              : [],
+          }),
           now,
         ],
       });
@@ -535,7 +635,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     }
 
     // Store official quota snapshots (with deduplication & outlier filtering)
-    if (body.account_mode !== 'external_exempt') {
+    if (!externalExempt) {
       for (const q of quotaSnaps) {
         if (
           !q ||
@@ -546,12 +646,17 @@ export function createApp(opts: ServerAppOptions): Hono {
         ) {
           continue;
         }
+        const poolId = safeIdentifier(q.pool_id, 64);
+        if (!poolId) continue;
         const frac = Math.max(0, Math.min(1, q.remaining_fraction));
-        const capturedAt = safeNonNegInt(q.captured_at) || now;
+        // Clamp client clock skew: a bogus future timestamp must never pin MAX(captured_at)
+        // (and therefore the whole pool/guardrail view) indefinitely.
+        const capturedAt = Math.min(now + 300, Math.max(now - 86400, safeNonNegInt(q.captured_at) || now));
+        const source = safeIdentifier(q.source, 32) || 'unknown';
         const isDisabled = q.is_disabled ? 1 : 0;
         const isOutlier =
           isDisabled === 0
-            ? await detectQuotaOutlier(db, q.pool_id, frac, auth.device_id, capturedAt)
+            ? await detectQuotaOutlier(db, poolId, frac, auth.device_id, capturedAt)
             : false;
 
         // Deduplicate if latest snapshot for this pool in the last 10m has identical fraction & disabled state
@@ -564,7 +669,7 @@ export function createApp(opts: ServerAppOptions): Hono {
            FROM quota_snapshots
            WHERE pool_id = ? AND is_outlier = 0
            ORDER BY captured_at DESC, id DESC LIMIT 1`,
-          [q.pool_id],
+          [poolId],
         );
         const unchanged =
           latest &&
@@ -582,12 +687,15 @@ export function createApp(opts: ServerAppOptions): Hono {
             [
               capturedAt,
               auth.device_id,
-              q.pool_id.trim().slice(0, 64),
+              poolId,
               frac,
-              typeof q.reset_at === 'number' && Number.isFinite(q.reset_at) ? Math.floor(q.reset_at) : null,
+              typeof q.reset_at === 'number' && Number.isFinite(q.reset_at)
+                && q.reset_at >= now && q.reset_at <= now + 90 * 86400
+                ? Math.floor(q.reset_at)
+                : null,
               isDisabled,
               isOutlier ? 1 : 0,
-              (q.source ?? 'unknown').slice(0, 32),
+              source,
             ],
           );
         }
@@ -601,14 +709,14 @@ export function createApp(opts: ServerAppOptions): Hono {
             [
               auth.member_id,
               auth.device_id,
-              q.pool_id,
+              poolId,
               `剔除离群配额快照 (${(frac * 100).toFixed(1)}%)`,
               JSON.stringify({ remaining_fraction: frac }),
               now,
             ],
           );
         } else {
-          await checkAndSendLowQuotaAlerts(db, q.pool_id, frac, Boolean(q.is_disabled));
+          await checkAndSendLowQuotaAlerts(db, poolId, frac, Boolean(q.is_disabled));
         }
       }
     }
@@ -625,7 +733,8 @@ export function createApp(opts: ServerAppOptions): Hono {
     );
 
     return c.json({
-      accepted_buckets: buckets.length,
+      accepted_buckets: acknowledged.length,
+      acknowledged_buckets: acknowledged,
       guardrail,
       family_salt: saltRow?.value ?? '',
       family_email_hmacs: hmacRows.map((r) => r.email_hmac),
@@ -649,7 +758,7 @@ export function createApp(opts: ServerAppOptions): Hono {
       [hash, auth.member_id, auth.role, now + 300, now],
     );
 
-    const origin = opts.publicBaseUrl ?? new URL(c.req.url).origin;
+    const origin = publicOrigin ?? new URL(c.req.url).origin;
     return c.json({
       url: `${origin.replace(/\/$/, '')}/api/v1/auth/redeem?ticket=${ticket}`,
       expires_in: 300,
@@ -692,7 +801,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     setCookie(c, 'agyfd_session', sessionToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: new URL(c.req.url).protocol === 'https:',
+      secure: publicOrigin !== null ? publicOrigin.startsWith('https:') : new URL(c.req.url).protocol === 'https:',
       maxAge: 7 * 86400,
       path: '/',
     });
@@ -717,7 +826,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     setCookie(c, 'agyfd_session', sessionToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: new URL(c.req.url).protocol === 'https:',
+      secure: publicOrigin !== null ? publicOrigin.startsWith('https:') : new URL(c.req.url).protocol === 'https:',
       maxAge: 7 * 86400,
       path: '/',
     });
@@ -1104,7 +1213,7 @@ export function createApp(opts: ServerAppOptions): Hono {
        VALUES (?, ?, ?, ?, ?)`,
       [hash, auth.member_id, auth.member_id, now + 900, now],
     );
-    const origin = (opts.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/$/, '');
+    const origin = (publicOrigin ?? new URL(c.req.url).origin).replace(/\/$/, '');
     return c.json({
       invite_code: code,
       join_uri: `agyfd://join?server=${encodeURIComponent(origin)}&code=${code}`,
@@ -1176,7 +1285,7 @@ export function createApp(opts: ServerAppOptions): Hono {
       [codeHash, memberId, now + 900, now],
     );
 
-    const origin = (opts.publicBaseUrl ?? new URL(c.req.url).origin).replace(/\/$/, '');
+    const origin = (publicOrigin ?? new URL(c.req.url).origin).replace(/\/$/, '');
     const joinUri = `agyfd://join?server=${encodeURIComponent(origin)}&code=${code}`;
     return c.json({
       member_id: memberId,
@@ -1198,25 +1307,29 @@ export function createApp(opts: ServerAppOptions): Hono {
     }>();
     const sets: string[] = [];
     const params: unknown[] = [];
-    if (typeof body.fair_share_pct === 'number') {
+    if (typeof body.fair_share_pct === 'number' && Number.isFinite(body.fair_share_pct)) {
       sets.push('fair_share_pct = ?');
-      params.push(body.fair_share_pct);
+      params.push(Math.max(0, Math.min(100, body.fair_share_pct)));
     }
-    if (typeof body.hard_cap_pct === 'number') {
+    if (typeof body.hard_cap_pct === 'number' && Number.isFinite(body.hard_cap_pct)) {
       sets.push('hard_cap_pct = ?');
-      params.push(body.hard_cap_pct);
+      params.push(Math.max(0, Math.min(100, body.hard_cap_pct)));
     }
     if (body.status && ['active', 'paused', 'revoked'].includes(body.status)) {
       sets.push('status = ?');
       params.push(body.status);
     }
-    if (typeof body.max_devices === 'number') {
+    if (typeof body.max_devices === 'number' && Number.isFinite(body.max_devices)) {
       sets.push('max_devices = ?');
-      params.push(Math.max(1, Math.min(20, body.max_devices)));
+      params.push(Math.round(Math.max(1, Math.min(20, body.max_devices))));
     }
-    if (sets.length === 0) return c.json({ error: 'no fields to update' }, 400);
+    if (sets.length === 0) return c.json({ error: 'no valid fields to update' }, 400);
     params.push(id);
     await db.execute(`UPDATE members SET ${sets.join(', ')} WHERE id = ?`, params);
+    // Revoking a member must immediately invalidate their already-issued web sessions too.
+    if (body.status === 'revoked') {
+      await db.execute(`DELETE FROM auth_sessions WHERE member_id = ?`, [id]);
+    }
     return c.json({ ok: true });
   });
 
@@ -1263,12 +1376,25 @@ export function createApp(opts: ServerAppOptions): Hono {
     if (nums.some((n) => typeof n !== 'number' || !Number.isFinite(n) || n < 0)) {
       return c.json({ error: 'pricing rates must be non-negative finite numbers' }, 400);
     }
+    const optionalRates = [
+      body.input_gt200k_per_m_usd,
+      body.cache_write_gt200k_per_m_usd,
+      body.cache_read_gt200k_per_m_usd,
+      body.output_gt200k_per_m_usd,
+    ];
+    if (optionalRates.some((n) => n !== undefined && (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1_000_000))) {
+      return c.json({ error: 'gt200k pricing rates must be non-negative finite numbers' }, 400);
+    }
+    if (nums.some((n) => n > 1_000_000)) {
+      return c.json({ error: 'pricing rates are unrealistically large' }, 400);
+    }
     const mult = body.pool_weight_multiplier ?? 1.0;
-    if (!Number.isFinite(mult) || mult <= 0) {
-      return c.json({ error: 'pool_weight_multiplier must be positive' }, 400);
+    if (!Number.isFinite(mult) || mult <= 0 || mult > 100) {
+      return c.json({ error: 'pool_weight_multiplier must be positive and <= 100' }, 400);
     }
     const effectiveFrom =
-      typeof body.effective_from === 'number' && Number.isFinite(body.effective_from) && body.effective_from >= 0
+      typeof body.effective_from === 'number' && Number.isFinite(body.effective_from)
+        && body.effective_from >= 0 && body.effective_from <= Math.floor(Date.now() / 1000)
         ? Math.floor(body.effective_from)
         : 0;
 
@@ -1318,20 +1444,39 @@ export function createApp(opts: ServerAppOptions): Hono {
 
   app.put('/api/v1/admin/settings', async (c) => {
     const body = await c.req.json<Record<string, string>>();
-    const allowed = new Set([
-      'min_client_version',
-      'guardrail_mode',
-      'unknown_account_policy',
-      'poll_interval_minutes',
-      'quota_retention_days',
-    ]);
     const now = Math.floor(Date.now() / 1000);
+    const allowed: Record<string, string> = {
+      min_client_version: '',
+      guardrail_mode: '',
+      unknown_account_policy: '',
+      poll_interval_minutes: '',
+      quota_retention_days: '',
+    };
+    const validators: Record<string, (s: string) => boolean> = {
+      min_client_version: (s) => /^\d{1,4}(\.\d{1,6}){0,3}$/.test(s),
+      guardrail_mode: (s) => s === 'enforce' || s === 'observe_only',
+      unknown_account_policy: (s) => s === 'family' || s === 'exempt',
+      poll_interval_minutes: (s) => /^\d+$/.test(s) && Number(s) >= 1 && Number(s) <= 1440,
+      quota_retention_days: (s) => /^\d+$/.test(s) && Number(s) >= 7 && Number(s) <= 365,
+    };
+    const rejected: string[] = [];
     for (const [k, v] of Object.entries(body)) {
-      if (!allowed.has(k)) continue;
+      if (!(k in allowed) || typeof v !== 'string') continue;
+      if (!validators[k](v)) {
+        rejected.push(k);
+        continue;
+      }
+      allowed[k] = v;
+    }
+    if (rejected.length > 0) {
+      return c.json({ error: `invalid setting values: ${rejected.join(', ')}` }, 400);
+    }
+    for (const [k, v] of Object.entries(allowed)) {
+      if (!v) continue;
       await db.execute(
         `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        [k, String(v), now],
+        [k, v, now],
       );
     }
     return c.json({ ok: true });
@@ -1340,7 +1485,9 @@ export function createApp(opts: ServerAppOptions): Hono {
   app.post('/api/v1/admin/guardrail/waive', async (c) => {
     const body = await c.req.json<{ member_id: string; hours?: number }>();
     const now = Math.floor(Date.now() / 1000);
-    const hours = Math.min(72, Math.max(1, body.hours ?? 6));
+    const hours = typeof body.hours === 'number' && Number.isFinite(body.hours)
+      ? Math.min(72, Math.max(1, body.hours))
+      : 6;
     await db.execute(
       `INSERT INTO guardrail_overrides (member_id, override_type, expires_at, created_by, created_at)
        VALUES (?, 'admin_waiver', ?, 'admin', ?)`,
@@ -1449,5 +1596,8 @@ export async function runScheduledMaintenance(db: SqlDriver): Promise<void> {
     { sql: `DELETE FROM invites WHERE expires_at < ?`, params: [now - 86400] },
     { sql: `DELETE FROM auth_tickets WHERE expires_at < ?`, params: [now - 3600] },
     { sql: `DELETE FROM auth_sessions WHERE expires_at < ?`, params: [now] },
+    { sql: `DELETE FROM guardrail_overrides WHERE expires_at < ?`, params: [now - 86400] },
+    { sql: `DELETE FROM alert_deliveries WHERE sent_at < ?`, params: [now - 30 * 86400] },
+    { sql: `DELETE FROM audit_events WHERE created_at < ?`, params: [now - 90 * 86400] },
   ]);
 }

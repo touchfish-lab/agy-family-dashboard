@@ -268,8 +268,12 @@ fn main() -> Result<()> {
         Commands::Uninstall => {
             let _ = uninstall_hooks();
             let _ = uninstall_scheduler();
+            // AGYFD_STATE_DIR is user-overridable and may point at a directory containing other
+            // data. Remove only the files agyfd itself created, never the whole directory tree.
             if let Ok(dir) = ClientConfig::state_dir() {
-                let _ = fs::remove_dir_all(dir);
+                for name in ["config.json", "ledger.db", "ledger.db-wal", "ledger.db-shm", "sync.lock"] {
+                    let _ = fs::remove_file(dir.join(name));
+                }
             }
             println!("Uninstalled agyfd hooks, scheduler, and local state.");
         }

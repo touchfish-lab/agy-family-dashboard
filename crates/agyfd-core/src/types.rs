@@ -175,6 +175,31 @@ impl ParsedTurn {
     }
 }
 
+/// Applies the strict outbound allowlist to every string channel in `SyncPayload`.
+/// Called immediately before serialization so no local protobuf/JSON-decoded text can escape.
+pub fn sanitize_outbound_payload(payload: &mut SyncPayload) {
+    for b in &mut payload.buckets {
+        b.model_id = crate::privacy::sanitize_outbound_id(&b.model_id, 128);
+    }
+    payload.buckets.retain(|b| !b.model_id.is_empty());
+    for o in &mut payload.session_odometers {
+        o.session_hmac = crate::privacy::sanitize_outbound_id(&o.session_hmac, 128);
+    }
+    payload.session_odometers.retain(|o| !o.session_hmac.is_empty());
+    for q in &mut payload.quota_snapshots {
+        q.pool_id = crate::privacy::sanitize_outbound_id(&q.pool_id, 64);
+        q.source = crate::privacy::sanitize_outbound_id(&q.source, 32);
+    }
+    payload.quota_snapshots.retain(|q| !q.pool_id.is_empty());
+    for m in &mut payload.parser_health.unknown_models {
+        *m = crate::privacy::sanitize_outbound_id(m, 128);
+    }
+    payload.parser_health.unknown_models.retain(|m| !m.is_empty());
+    payload.parser_health.unknown_models.truncate(50);
+    payload.platform = crate::privacy::sanitize_outbound_id(&payload.platform, 32);
+    payload.client_version = crate::privacy::sanitize_outbound_id(&payload.client_version, 64);
+}
+
 /// Guardrail state cached locally from server sync responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedGuardrail {

@@ -283,8 +283,30 @@ fn handle_afd_slash_command(cmd_line: &str) -> Result<String> {
         }
         "confirm-burst" => {
             let mut g = ledger.get_cached_guardrail().unwrap_or_default();
-            g.burst_confirmed_until = Some(now + 3600);
+            // Only a real Tier 2/3 lock can be burst-confirmed; otherwise a user could pre-arm
+            // an override hours before ever crossing their fair share.
+            if g.tier < 2 {
+                return Ok("当前未触发预算软锁（Tier 0/1），无需 `/afd confirm-burst`。".to_string());
+            }
+            let until = now + 3600;
+            g.burst_confirmed_until = Some(until);
             ledger.set_cached_guardrail(&g)?;
+            if let Ok(cfg_ok) = ClientConfig::load() {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build();
+                if let Ok(client) = client {
+                    let url = format!("{}/api/v1/member/burst-confirm", cfg_ok.server_url);
+                    if crate::sync::require_https(&url).is_ok() {
+                        let _ = client
+                            .post(&url)
+                            .header("Authorization", format!("Bearer {}", cfg_ok.device_token))
+                            .json(&json!({}))
+                            .send();
+                    }
+                }
+            }
             Ok("**已临时放行 Tier 2 突发额度确认**（有效期 1 小时）。请留意全组共享池余量。".to_string())
         }
         "sync" => {
