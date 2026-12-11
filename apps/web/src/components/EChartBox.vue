@@ -10,21 +10,30 @@ const props = defineProps<{
 const el = ref<HTMLDivElement | null>(null);
 let chart: echarts.ECharts | null = null;
 
-function render() {
+function initChart() {
   if (!el.value) return;
   if (chart) chart.dispose();
   chart = echarts.init(el.value, props.theme === 'dark' ? 'dark' : undefined);
   chart.setOption({ backgroundColor: 'transparent', ...props.option });
 }
 
+function updateOption() {
+  if (!chart) {
+    initChart();
+    return;
+  }
+  chart.setOption({ backgroundColor: 'transparent', ...props.option }, { notMerge: true });
+}
+
 const onResize = () => chart?.resize();
 
 onMounted(() => {
-  render();
+  initChart();
   window.addEventListener('resize', onResize);
 });
 
-watch(() => [props.option, props.theme], render, { deep: true });
+watch(() => props.theme, initChart);
+watch(() => props.option, updateOption, { deep: true });
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize);

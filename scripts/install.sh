@@ -31,10 +31,34 @@ case "$OS-$ARCH" in
 esac
 
 mkdir -p "$INSTALL_DIR"
-URL="https://github.com/$REPO/releases/latest/download/$TARGET"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+BASE_URL="https://github.com/$REPO/releases/latest/download"
+URL="$BASE_URL/$TARGET"
+SHA_URL="$BASE_URL/$TARGET.sha256"
+
 echo "Downloading $URL ..."
-curl -fsSL "$URL" -o "$INSTALL_DIR/agyfd"
-chmod +x "$INSTALL_DIR/agyfd"
+curl -fsSL "$URL" -o "$TMP_DIR/$TARGET"
+
+if curl -fsSL "$SHA_URL" -o "$TMP_DIR/$TARGET.sha256" 2>/dev/null; then
+  echo "Verifying SHA-256 checksum ..."
+  EXPECTED="$(awk '{print $1}' "$TMP_DIR/$TARGET.sha256")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP_DIR/$TARGET" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP_DIR/$TARGET" | awk '{print $1}')"
+  else
+    ACTUAL=""
+  fi
+  if [ -n "$ACTUAL" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Checksum mismatch! expected=$EXPECTED actual=$ACTUAL" >&2
+    exit 1
+  fi
+fi
+
+chmod +x "$TMP_DIR/$TARGET"
+mv "$TMP_DIR/$TARGET" "$INSTALL_DIR/agyfd"
 
 echo "Installed agyfd to $INSTALL_DIR/agyfd"
 if [ -n "$JOIN_URI" ]; then

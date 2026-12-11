@@ -8,7 +8,7 @@
     "dev:web": "pnpm --filter @agyfd/web dev",
     "build": "pnpm --filter @agyfd/server-core build && pnpm --filter @agyfd/server-node build && pnpm --filter @agyfd/worker build && pnpm --filter @agyfd/web build",
     "test": "pnpm --filter @agyfd/server-core test && pnpm --filter @agyfd/server-node test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm --filter @agyfd/server-core build && pnpm -r typecheck"
   },
   "devDependencies": {
     "typescript": "^5.8.2"

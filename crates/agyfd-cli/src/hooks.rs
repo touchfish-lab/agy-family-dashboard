@@ -28,6 +28,7 @@ struct StopInput {
 }
 
 /// Non-destructively merges `agyfd` hooks into `~/.gemini/config/hooks.json`.
+/// Refuses to overwrite an existing `hooks.json` if it is not valid JSON (prevents wiping user hooks).
 pub fn install_hooks() -> Result<()> {
     let hooks_path = ClientConfig::hooks_json_path()?;
     if let Some(parent) = hooks_path.parent() {
@@ -35,11 +36,23 @@ pub fn install_hooks() -> Result<()> {
     }
 
     let mut root: serde_json::Map<String, Value> = if hooks_path.exists() {
-        let raw = fs::read_to_string(&hooks_path).unwrap_or_else(|_| "{}".to_string());
-        serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
+        let raw = fs::read_to_string(&hooks_path)?;
+        if raw.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "existing {} is not valid JSON ({e}); fix it before installing agyfd hooks to avoid overwriting your other hooks",
+                    hooks_path.display()
+                )
+            })?;
+            parsed.as_object().cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "existing {} must be a top-level JSON object",
+                    hooks_path.display()
+                )
+            })?
+        }
     } else {
         serde_json::Map::new()
     };
@@ -151,7 +164,14 @@ pub fn handle_pre_invocation() -> Result<()> {
     Ok(())
 }
 
-fn evaluate_guardrail(g: &CachedGuardrail, model_name: &str, now_sec: i64) -> Value {
+pub(crate) fn evaluate_guardrail(g: &CachedGuardrail, model_name: &str, now_sec: i64) -> Value {
+    // Never keep blocking users with a stale cached Tier 2/3 lock after pool reset or >12h without sync.
+    let reset_passed = g.reset_at.is_some_and(|r| r > 0 && now_sec >= r);
+    let cache_stale = g.updated_at > 0 && now_sec - g.updated_at > 12 * 3600;
+    if (g.tier == 2 || g.tier == 3) && (reset_passed || cache_stale) {
+        return json!({});
+    }
+
     match g.tier {
         0 => json!({}),
         1 => {
@@ -174,10 +194,10 @@ fn evaluate_guardrail(g: &CachedGuardrail, model_name: &str, now_sec: i64) -> Va
             })
         }
         2 => {
-            if let Some(until) = g.burst_confirmed_until {
-                if until > now_sec {
-                    return json!({});
-                }
+            if let Some(until) = g.burst_confirmed_until
+                && until > now_sec
+            {
+                return json!({});
             }
             let msg = g.message.clone().unwrap_or_else(|| {
                 format!(
@@ -314,10 +334,73 @@ pub fn handle_stop() -> Result<()> {
 
 fn spawn_background_sync() {
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("agyfd"));
-    let _ = Command::new(exe)
-        .args(["sync", "--background"])
+    let mut cmd = Command::new(exe);
+    cmd.args(["sync", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into its own process group so hook runner teardown doesn't kill the background sync
+        cmd.process_group(0);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_guardrail_tier_and_stale_reset_expiry() {
+        let now = 1_800_000_000;
+        let g_tier2 = CachedGuardrail {
+            tier: 2,
+            member_share_pct: 16.67,
+            current_usage_pct: 22.0,
+            pool_remaining_pct: 30.0,
+            reset_at: Some(now + 3600),
+            updated_at: now - 60,
+            ..Default::default()
+        };
+        let blocked = evaluate_guardrail(&g_tier2, "gemini-4-neon", now);
+        assert_eq!(blocked["terminationBehavior"], "terminate");
+
+        // Burst confirmation allows through
+        let mut g_burst = g_tier2.clone();
+        g_burst.burst_confirmed_until = Some(now + 1800);
+        assert_eq!(evaluate_guardrail(&g_burst, "gemini-4-neon", now), json!({}));
+
+        // After pool reset_at passes, stale Tier 2 lock must auto-release
+        let mut g_expired = g_tier2.clone();
+        g_expired.reset_at = Some(now - 10);
+        assert_eq!(evaluate_guardrail(&g_expired, "gemini-4-neon", now), json!({}));
+
+        // Tier 3 blocks heavy models but allows lightweight models
+        let g_tier3 = CachedGuardrail {
+            tier: 3,
+            reset_at: Some(now + 3600),
+            updated_at: now - 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_guardrail(&g_tier3, "gemini-4-neon", now)["terminationBehavior"],
+            "terminate"
+        );
+        assert_eq!(
+            evaluate_guardrail(&g_tier3, "gemini-3-flash", now),
+            json!({})
+        );
+    }
 }

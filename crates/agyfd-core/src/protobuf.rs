@@ -37,7 +37,7 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ProtoError> {
         }
         let byte = buf[*pos];
         *pos += 1;
-        if shift >= 64 {
+        if shift >= 64 || (shift == 63 && (byte & 0xfe) != 0) {
             return Err(ProtoError::VarintOverflow);
         }
         result |= ((byte & 0x7f) as u64) << shift;
@@ -145,10 +145,11 @@ pub fn decode_gen_metadata(buf: &[u8]) -> Result<DecodedGenMetadata, ProtoError>
                 out.step_indices.push(v as i64);
             }
             (4, WireValue::Bytes(b)) => {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    if !s.is_empty() && s.len() <= 64 {
-                        out.generation_uuid = Some(s.to_string());
-                    }
+                if let Ok(s) = std::str::from_utf8(b)
+                    && !s.is_empty()
+                    && s.len() <= 64
+                {
+                    out.generation_uuid = Some(s.to_string());
                 }
             }
             _ => {}
@@ -203,10 +204,8 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
                                 out.last_step_index = Some(idx);
                             }
                         }
-                        "cascade_id" => {
-                            if v.len() <= 64 {
-                                out.cascade_id = Some(v);
-                            }
+                        "cascade_id" if v.len() <= 64 => {
+                            out.cascade_id = Some(v);
                         }
                         _ => {}
                     }
@@ -235,12 +234,12 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                 }
             }
             (1, WireValue::Bytes(b)) => {
-                if out.explicit_model.is_none() {
-                    if let Ok(s) = std::str::from_utf8(b) {
-                        if !s.is_empty() && s.len() <= 128 {
-                            out.explicit_model = Some(s.to_string());
-                        }
-                    }
+                if out.explicit_model.is_none()
+                    && let Ok(s) = std::str::from_utf8(b)
+                    && !s.is_empty()
+                    && s.len() <= 128
+                {
+                    out.explicit_model = Some(s.to_string());
                 }
             }
             (2, WireValue::Varint(v)) => out.input_tokens = v,
@@ -248,10 +247,11 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
             (4, WireValue::Varint(v)) => out.cache_write_tokens = v,
             (5, WireValue::Varint(v)) => out.cache_read_tokens = v,
             (7, WireValue::Bytes(b)) => {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    if !s.is_empty() && s.len() <= 128 {
-                        fallback_response_id = Some(s.to_string());
-                    }
+                if let Ok(s) = std::str::from_utf8(b)
+                    && !s.is_empty()
+                    && s.len() <= 128
+                {
+                    fallback_response_id = Some(s.to_string());
                 }
             }
             (9, WireValue::Varint(v)) => {
@@ -263,10 +263,11 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                 has_response_output = true;
             }
             (11, WireValue::Bytes(b)) => {
-                if let Ok(s) = std::str::from_utf8(b) {
-                    if !s.is_empty() && s.len() <= 128 {
-                        out.response_id = Some(s.to_string());
-                    }
+                if let Ok(s) = std::str::from_utf8(b)
+                    && !s.is_empty()
+                    && s.len() <= 128
+                {
+                    out.response_id = Some(s.to_string());
                 }
             }
             _ => {}
@@ -275,6 +276,8 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
 
     if !has_thinking && !has_response_output && total_output_fallback > 0 {
         out.output_tokens = total_output_fallback;
+    } else if has_thinking && !has_response_output && total_output_fallback > out.thinking_tokens {
+        out.output_tokens = total_output_fallback - out.thinking_tokens;
     }
 
     if out.response_id.is_none() {
@@ -305,12 +308,11 @@ fn decode_kv_entry(buf: &[u8]) -> Option<(String, String)> {
 pub fn decode_step_metadata_timestamp(buf: &[u8]) -> Option<i64> {
     let fields = decode_wire_fields(buf).ok()?;
     for f in fields {
-        if f.number == 1 {
-            if let WireValue::Bytes(ts_bytes) = f.value {
-                if let Some(sec) = decode_timestamp_seconds(ts_bytes) {
-                    return Some(sec);
-                }
-            }
+        if f.number == 1
+            && let WireValue::Bytes(ts_bytes) = f.value
+            && let Some(sec) = decode_timestamp_seconds(ts_bytes)
+        {
+            return Some(sec);
         }
     }
     None
@@ -319,12 +321,11 @@ pub fn decode_step_metadata_timestamp(buf: &[u8]) -> Option<i64> {
 fn decode_timestamp_seconds(buf: &[u8]) -> Option<i64> {
     let fields = decode_wire_fields(buf).ok()?;
     for f in fields {
-        if f.number == 1 {
-            if let WireValue::Varint(sec) = f.value {
-                if is_plausible_unix_sec(sec) {
-                    return Some(sec as i64);
-                }
-            }
+        if f.number == 1
+            && let WireValue::Varint(sec) = f.value
+            && is_plausible_unix_sec(sec)
+        {
+            return Some(sec as i64);
         }
     }
     None

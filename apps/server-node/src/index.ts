@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createApp, runScheduledMaintenance } from '@agyfd/server-core';
 import { NodeSqliteDriver } from './sqlite-driver.js';
@@ -9,7 +9,9 @@ const HOST = process.env.HOST ?? '127.0.0.1';
 const DB_PATH = process.env.AGYFD_DB_PATH ?? './data/agyfd.db';
 const ADMIN_KEY = process.env.AGYFD_ADMIN_KEY ?? '';
 const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
+const TRUST_CF_ACCESS_HEADER = process.env.TRUST_CF_ACCESS_HEADER === 'true';
 const STATIC_DIR = resolve(process.env.AGYFD_WEB_DIR ?? join(import.meta.dirname, '../../web/dist'));
+const STATIC_PREFIX = STATIC_DIR.endsWith(sep) ? STATIC_DIR : `${STATIC_DIR}${sep}`;
 
 if (!ADMIN_KEY) {
   console.warn('[agyfd] WARNING: AGYFD_ADMIN_KEY is not set; admin endpoints will reject requests.');
@@ -20,6 +22,7 @@ const app = createApp({
   db: driver,
   adminKey: ADMIN_KEY,
   publicBaseUrl: PUBLIC_BASE_URL,
+  trustCfAccessHeader: TRUST_CF_ACCESS_HEADER,
 });
 
 const MIME: Record<string, string> = {
@@ -37,9 +40,18 @@ app.get('*', (c) => {
   if (!existsSync(STATIC_DIR)) {
     return c.text('agy-family-dashboard server running. Build apps/web to serve the UI.', 200);
   }
-  const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
-  const target = resolve(STATIC_DIR, `.${reqPath}`);
-  if (target.startsWith(STATIC_DIR) && existsSync(target) && statSync(target).isFile()) {
+  let decodedPath = c.req.path === '/' ? '/index.html' : c.req.path;
+  try {
+    decodedPath = decodeURIComponent(decodedPath);
+  } catch {
+    return c.text('Bad Request', 400);
+  }
+  const target = resolve(STATIC_DIR, `.${decodedPath}`);
+  if (
+    (target === STATIC_DIR || target.startsWith(STATIC_PREFIX)) &&
+    existsSync(target) &&
+    statSync(target).isFile()
+  ) {
     const ext = extname(target);
     return c.body(readFileSync(target), 200, {
       'Content-Type': MIME[ext] ?? 'application/octet-stream',

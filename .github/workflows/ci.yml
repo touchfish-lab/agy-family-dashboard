@@ -1,10 +1,15 @@
-name: CI & Cross-Platform Build
+name: CI & CD Pipeline
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   rust-test:
@@ -12,6 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust unit & Canary privacy firewall tests
         run: cargo test --workspace
 
@@ -26,9 +35,126 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test
+
+  docker-image:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [rust-test, server-and-web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: ${{ startsWith(github.ref, 'refs/tags/v') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [docker-image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - name: Deploy container to VPS via SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "DEPLOY_HOST or DEPLOY_SSH_KEY not configured; skipping auto-deploy."
+            exit 0
+          fi
+
+          IMAGE="$(echo "${IMAGE_REPO}:latest" | tr '[:upper:]' '[:lower:]')"
+          PORT="${DEPLOY_PORT:-22}"
+          USER="${DEPLOY_USER:-ubuntu}"
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh -i ~/.ssh/deploy_key -p "$PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            "${USER}@${DEPLOY_HOST}" \
+            "IMAGE='${IMAGE}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' bash -s" <<'EOF'
+          set -euo pipefail
+
+          APP_DIR="/opt/agy-family-dashboard"
+          if [ ! -f "$APP_DIR/.env" ]; then
+            echo "Missing $APP_DIR/.env on target server" >&2
+            exit 1
+          fi
+          mkdir -p "$APP_DIR/data"
+
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+          docker pull "$IMAGE"
+
+          docker rm -f agy-family-dashboard >/dev/null 2>&1 || true
+          docker run -d \
+            --name agy-family-dashboard \
+            --restart unless-stopped \
+            --memory=384m \
+            --memory-swap=512m \
+            -p 127.0.0.1:8787:8787 \
+            --env-file "$APP_DIR/.env" \
+            -e HOST=0.0.0.0 \
+            -e PORT=8787 \
+            -e AGYFD_DB_PATH=/data/agyfd.db \
+            -v "$APP_DIR/data:/data" \
+            "$IMAGE"
+
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8787/api/health >/dev/null; then
+              echo "Health check passed!"
+              curl -fsS http://127.0.0.1:8787/api/health
+              echo ""
+              docker image prune -f >/dev/null 2>&1 || true
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "Container failed health check; recent logs:" >&2
+          docker logs --tail 50 agy-family-dashboard >&2 || true
+          exit 1
+          EOF
 
   release-binaries:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -40,9 +166,17 @@ jobs:
             target: x86_64-unknown-linux-musl
             asset: agyfd-linux-x86_64-musl
             bin: agyfd
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: agyfd-linux-aarch64-musl
+            bin: agyfd
           - os: macos-14
             target: aarch64-apple-darwin
             asset: agyfd-macos-arm64
+            bin: agyfd
+          - os: macos-13
+            target: x86_64-apple-darwin
+            asset: agyfd-macos-x86_64
             bin: agyfd
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -55,12 +189,46 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - name: Install musl-tools on Linux
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build release binary
         run: cargo build --release --bin agyfd --target ${{ matrix.target }}
-      - name: Upload artifact
+      - name: Prepare asset & SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          fi
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          path: dist/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+          fi

@@ -163,7 +163,7 @@ pub struct ParsedTurn {
 
 impl ParsedTurn {
     pub fn bucket_15m(&self) -> i64 {
-        (self.timestamp_sec / BUCKET_SECONDS) * BUCKET_SECONDS
+        align_bucket_15m(self.timestamp_sec)
     }
 
     pub fn total_tokens(&self) -> u64 {

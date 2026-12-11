@@ -1,9 +1,12 @@
 import { createApp, runScheduledMaintenance, type SqlDriver, type SqlStatement } from '@agyfd/server-core';
 
+type ServerApp = ReturnType<typeof createApp>;
+
 export interface Env {
   DB: D1Database;
   AGYFD_ADMIN_KEY: string;
   PUBLIC_BASE_URL?: string;
+  TRUST_CF_ACCESS_HEADER?: string;
   ASSETS?: Fetcher;
 }
 
@@ -48,17 +51,32 @@ class D1SqlDriver implements SqlDriver {
   }
 }
 
+// Cache Hono app (and its schema-initialized promise) per D1 binding inside the Worker isolate
+// so `initializeSchema` does NOT run 30+ D1 queries on every single HTTP request.
+const appCache = new WeakMap<D1Database, { key: string; app: ServerApp }>();
+
+function getOrCreateApp(env: Env): ServerApp {
+  const cacheKey = `${env.AGYFD_ADMIN_KEY ?? ''}|${env.PUBLIC_BASE_URL ?? ''}|${env.TRUST_CF_ACCESS_HEADER ?? ''}`;
+  const cached = appCache.get(env.DB);
+  if (cached && cached.key === cacheKey) {
+    return cached.app;
+  }
+  const driver = new D1SqlDriver(env.DB);
+  const app = createApp({
+    db: driver,
+    adminKey: env.AGYFD_ADMIN_KEY ?? '',
+    publicBaseUrl: env.PUBLIC_BASE_URL,
+    trustCfAccessHeader: env.TRUST_CF_ACCESS_HEADER === 'true',
+  });
+  appCache.set(env.DB, { key: cacheKey, app });
+  return app;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
-      const driver = new D1SqlDriver(env.DB);
-      const app = createApp({
-        db: driver,
-        adminKey: env.AGYFD_ADMIN_KEY ?? '',
-        publicBaseUrl: env.PUBLIC_BASE_URL,
-      });
-      return app.fetch(request, env, ctx);
+      return getOrCreateApp(env).fetch(request, env, ctx);
     }
 
     if (env.ASSETS) {

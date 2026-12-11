@@ -2,15 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import type * as echarts from 'echarts';
 import EChartBox from './components/EChartBox.vue';
-import {
-  apiFetch,
-  formatAgo,
-  formatCountdown,
-  formatTokens,
-  getDemoFlag,
-  getStoredAdminKey,
-  setStoredAdminKey,
-} from './api';
+import { apiFetch, formatAgo, formatCountdown, formatTokens, getDemoFlag } from './api';
 
 type TabId = 'overview' | 'members' | 'analytics' | 'audit' | 'pricing' | 'settings';
 
@@ -20,7 +12,9 @@ const theme = ref<'light' | 'dark'>(
 );
 const demo = ref<boolean>(getDemoFlag());
 const activeTab = ref<TabId>('overview');
-const adminKeyInput = ref<string>(getStoredAdminKey());
+const overviewWindow = ref<'5h' | '7d' | '30d'>('7d');
+const analyticsDays = ref<number>(7);
+const adminKeyInput = ref<string>('');
 const authError = ref<string>('');
 const authenticated = ref<boolean>(demo.value);
 const viewerRole = ref<'admin' | 'member' | null>(demo.value ? 'admin' : null);
@@ -32,11 +26,12 @@ const auditData = ref<any>(null);
 const pricingData = ref<any>(null);
 const settingsData = ref<any>(null);
 
-// Admin interactive form states
+// Admin / member interactive form states
 const inviteName = ref('');
 const inviteEmail = ref('');
 const inviteShare = ref(16.67);
 const createdInvite = ref<any>(null);
+const selfInvite = ref<any>(null);
 
 const priceForm = ref({
   model_id: '',
@@ -61,7 +56,7 @@ function notify(msg: string) {
   toast.value = msg;
   setTimeout(() => {
     if (toast.value === msg) toast.value = '';
-  }, 3500);
+  }, 4000);
 }
 
 const T = computed(() =>
@@ -76,9 +71,19 @@ const T = computed(() =>
         demoBadge: '演示模式',
         enterDemo: '预览 Demo',
         exitDemo: '退出 Demo',
+        logout: '退出登录',
         loginTitle: '登录 agy-family-dashboard',
-        loginDesc: '使用 /afd open 免密短链进入，或输入管理员 AGYFD_ADMIN_KEY。',
+        loginDesc: '使用 /afd open 免密短链进入，或输入管理员 AGYFD_ADMIN_KEY（服务端签发 HttpOnly Cookie）。',
         loginBtn: '验证管理员密钥',
+        lockedByWeekly: '周池锁定',
+        resetLabel: '重置',
+        etaLabel: '燃尽预计',
+        apiEquivTotal: '本周期等效 API 总额',
+        cacheSavings: 'Prompt Cache 节省率',
+        ghostGap: '未归因幽灵差值',
+        memberCount: '成员人数',
+        memberShareTitle: '成员校准后占池比例（含公平份额虚线）',
+        calibratedHint: '已按模型扣池倍率校准',
       }
     : {
         overview: 'Overview',
@@ -90,9 +95,19 @@ const T = computed(() =>
         demoBadge: 'DEMO',
         enterDemo: 'Try Demo',
         exitDemo: 'Exit Demo',
+        logout: 'Sign Out',
         loginTitle: 'Sign in to agy-family-dashboard',
-        loginDesc: 'Open via `/afd open` magic link or enter your AGYFD_ADMIN_KEY.',
+        loginDesc: 'Open via `/afd open` magic link or enter AGYFD_ADMIN_KEY (issues HttpOnly session cookie).',
         loginBtn: 'Sign in as Admin',
+        lockedByWeekly: 'Locked (Weekly)',
+        resetLabel: 'Reset',
+        etaLabel: 'ETA Empty',
+        apiEquivTotal: 'API-Equivalent Total',
+        cacheSavings: 'Prompt Cache Savings',
+        ghostGap: 'Unattributed Ghost Gap',
+        memberCount: 'Members',
+        memberShareTitle: 'Calibrated Member Pool Share (with Fair-Share Marker)',
+        calibratedHint: 'Weighted by model pool multipliers',
       },
 );
 
@@ -129,21 +144,49 @@ async function checkAuthAndLoad() {
 }
 
 async function loginAdmin() {
-  setStoredAdminKey(adminKeyInput.value.trim());
-  await checkAuthAndLoad();
-  if (!authenticated.value) {
+  authError.value = '';
+  const key = adminKeyInput.value.trim();
+  if (!key) return;
+  try {
+    await apiFetch(
+      '/api/v1/auth/admin-login',
+      { method: 'POST', body: JSON.stringify({ admin_key: key }) },
+      false,
+    );
+    adminKeyInput.value = '';
+    await checkAuthAndLoad();
+  } catch {
     authError.value = lang.value === 'zh' ? '管理员密钥无效' : 'Invalid admin key';
   }
+}
+
+async function logout() {
+  try {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST', body: '{}' }, false);
+  } catch {
+    // ignore
+  }
+  localStorage.removeItem('agyfd_admin_key');
+  authenticated.value = false;
+  viewerRole.value = null;
 }
 
 async function loadCurrentTab() {
   try {
     if (activeTab.value === 'overview') {
-      overview.value = await apiFetch('/api/v1/dashboard/overview?window=7d', {}, demo.value);
+      overview.value = await apiFetch(
+        `/api/v1/dashboard/overview?window=${overviewWindow.value}`,
+        {},
+        demo.value,
+      );
     } else if (activeTab.value === 'members') {
       membersData.value = await apiFetch('/api/v1/dashboard/members', {}, demo.value);
     } else if (activeTab.value === 'analytics') {
-      analyticsData.value = await apiFetch('/api/v1/dashboard/analytics?days=7', {}, demo.value);
+      analyticsData.value = await apiFetch(
+        `/api/v1/dashboard/analytics?days=${analyticsDays.value}`,
+        {},
+        demo.value,
+      );
     } else if (activeTab.value === 'audit') {
       auditData.value = await apiFetch('/api/v1/dashboard/audit', {}, demo.value);
     } else if (activeTab.value === 'pricing') {
@@ -156,7 +199,7 @@ async function loadCurrentTab() {
   }
 }
 
-watch(activeTab, () => {
+watch([activeTab, overviewWindow, analyticsDays], () => {
   if (authenticated.value) loadCurrentTab();
 });
 
@@ -171,61 +214,167 @@ function toggleDemo() {
 
 async function createInvite() {
   if (!inviteName.value || !inviteEmail.value) return;
-  const res = await apiFetch(
-    '/api/v1/admin/invites',
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        display_name: inviteName.value,
-        email: inviteEmail.value,
-        fair_share_pct: Number(inviteShare.value),
-      }),
-    },
-    false,
-  );
-  createdInvite.value = res;
-  notify('已生成 15 分钟一次性入组命令');
-  loadCurrentTab();
+  try {
+    const res = await apiFetch(
+      '/api/v1/admin/invites',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          display_name: inviteName.value,
+          email: inviteEmail.value,
+          fair_share_pct: Number(inviteShare.value),
+        }),
+      },
+      false,
+    );
+    createdInvite.value = res;
+    notify('已生成 15 分钟一次性入组命令');
+    await loadCurrentTab();
+  } catch (e: any) {
+    notify(`生成邀请失败: ${e.message}`);
+  }
+}
+
+async function createSelfInvite() {
+  try {
+    selfInvite.value = await apiFetch('/api/v1/member/device-invite', { method: 'POST', body: '{}' }, false);
+    notify('已生成本人 15 分钟一次性设备/SSH Host 绑定链接');
+  } catch (e: any) {
+    notify(`生成设备绑定链接失败: ${e.message}`);
+  }
+}
+
+async function revokeDevice(deviceId: string, deviceName: string) {
+  try {
+    await apiFetch(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }, false);
+    notify(`已吊销设备 ${deviceName}`);
+    await loadCurrentTab();
+  } catch (e: any) {
+    notify(`吊销失败: ${e.message}`);
+  }
+}
+
+async function waiveMember(memberId: string, name: string) {
+  try {
+    await apiFetch(
+      '/api/v1/admin/guardrail/waive',
+      { method: 'POST', body: JSON.stringify({ member_id: memberId, hours: 6 }) },
+      false,
+    );
+    notify(`已为 ${name} 豁免 6 小时红线保护锁`);
+  } catch (e: any) {
+    notify(`豁免失败: ${e.message}`);
+  }
+}
+
+function selectRuleForEdit(r: any) {
+  priceForm.value = {
+    model_id: r.model_id,
+    pool_id: r.pool_id === 'claude' ? 'claude' : 'gemini',
+    input_per_m_usd: Number((r.input_per_m_micro_usd / 1e6).toFixed(4)),
+    cache_write_per_m_usd: Number((r.cache_write_per_m_micro_usd / 1e6).toFixed(4)),
+    cache_read_per_m_usd: Number((r.cache_read_per_m_micro_usd / 1e6).toFixed(4)),
+    output_per_m_usd: Number((r.output_per_m_micro_usd / 1e6).toFixed(4)),
+    pool_weight_multiplier: r.pool_weight_multiplier,
+  };
 }
 
 async function submitPricing() {
   if (!priceForm.value.model_id) return;
-  const res = await apiFetch<{ recomputed_buckets: number }>(
-    '/api/v1/admin/pricing',
-    { method: 'POST', body: JSON.stringify(priceForm.value) },
-    false,
-  );
-  notify(`已更新定价并重算 ${res.recomputed_buckets} 个历史 15m 桶`);
-  loadCurrentTab();
+  try {
+    const res = await apiFetch<{ recomputed_buckets: number }>(
+      '/api/v1/admin/pricing',
+      { method: 'POST', body: JSON.stringify(priceForm.value) },
+      false,
+    );
+    notify(`已更新定价并重算 ${res.recomputed_buckets} 个历史 15m 桶`);
+    await loadCurrentTab();
+  } catch (e: any) {
+    notify(`更新定价失败: ${e.message}`);
+  }
 }
 
 async function triggerCalibrate() {
-  const res = await apiFetch<{ new_audit_events: number; resolved_by_backfill: number }>(
-    '/api/v1/admin/calibrate',
-    { method: 'POST', body: '{}' },
-    false,
-  );
-  notify(`校准完成：新增审计 ${res.new_audit_events} 条，补传自动销案 ${res.resolved_by_backfill} 条`);
-  loadCurrentTab();
+  try {
+    const res = await apiFetch<{
+      recommendations: any[];
+      new_audit_events: number;
+      resolved_by_backfill: number;
+    }>('/api/v1/admin/calibrate', { method: 'POST', body: '{}' }, false);
+    notify(`校准完成：新增审计 ${res.new_audit_events} 条，补传自动销案 ${res.resolved_by_backfill} 条`);
+    await loadCurrentTab();
+    if (auditData.value && res.recommendations?.length) {
+      auditData.value.recommendations = res.recommendations;
+    }
+  } catch (e: any) {
+    notify(`校准失败: ${e.message}`);
+  }
 }
 
 async function saveSettings() {
   if (!settingsData.value?.settings) return;
-  await apiFetch(
-    '/api/v1/admin/settings',
-    { method: 'PUT', body: JSON.stringify(settingsData.value.settings) },
-    false,
-  );
-  notify('系统规则已保存');
+  try {
+    await apiFetch(
+      '/api/v1/admin/settings',
+      { method: 'PUT', body: JSON.stringify(settingsData.value.settings) },
+      false,
+    );
+    notify('系统规则已保存');
+  } catch (e: any) {
+    notify(`保存配置失败: ${e.message}`);
+  }
 }
 
 async function addAlertChannel() {
   if (!alertForm.value.name || !alertForm.value.webhook_url) return;
-  await apiFetch('/api/v1/admin/alerts', { method: 'POST', body: JSON.stringify(alertForm.value) }, false);
-  alertForm.value.name = '';
-  alertForm.value.webhook_url = '';
-  notify('通知通道已添加');
-  loadCurrentTab();
+  try {
+    await apiFetch('/api/v1/admin/alerts', { method: 'POST', body: JSON.stringify(alertForm.value) }, false);
+    alertForm.value.name = '';
+    alertForm.value.webhook_url = '';
+    alertForm.value.secret = '';
+    notify('通知通道已添加');
+    await loadCurrentTab();
+  } catch (e: any) {
+    notify(`添加通道失败: ${e.message}`);
+  }
+}
+
+async function testAlertChannel(id: string) {
+  try {
+    const res = await apiFetch<{ sent: boolean; reason?: string }>(
+      `/api/v1/admin/alerts/${encodeURIComponent(id)}/test`,
+      { method: 'POST', body: '{}' },
+      false,
+    );
+    notify(res.sent ? '测试通知发送成功' : `发送失败: ${res.reason ?? 'unknown'}`);
+  } catch (e: any) {
+    notify(`测试通知失败: ${e.message}`);
+  }
+}
+
+async function deleteAlertChannel(id: string) {
+  try {
+    await apiFetch(`/api/v1/admin/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }, false);
+    notify('通知通道已删除');
+    await loadCurrentTab();
+  } catch (e: any) {
+    notify(`删除通道失败: ${e.message}`);
+  }
+}
+
+async function downloadBackup() {
+  try {
+    const data = await apiFetch('/api/v1/admin/backup', {}, false);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agyfd-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e: any) {
+    notify(`导出备份失败: ${e.message}`);
+  }
 }
 
 const tokenStackOption = computed<echarts.EChartsOption>(() => {
@@ -298,6 +447,7 @@ onMounted(checkAuthAndLoad);
         <button class="btn" @click="theme = theme === 'dark' ? 'light' : 'dark'">
           {{ theme === 'dark' ? '☀' : '☾' }}
         </button>
+        <button v-if="authenticated && !demo" class="btn" @click="logout">{{ T.logout }}</button>
       </div>
     </header>
 
@@ -328,11 +478,23 @@ onMounted(checkAuthAndLoad);
 
       <!-- 1. Overview -->
       <template v-else-if="activeTab === 'overview' && overview">
+        <div style="display: flex; justify-content: flex-end; gap: 6px;">
+          <button
+            v-for="w in (['5h', '7d', '30d'] as const)"
+            :key="w"
+            class="btn"
+            :class="{ 'btn-primary': overviewWindow === w }"
+            @click="overviewWindow = w"
+          >
+            {{ w }}
+          </button>
+        </div>
+
         <section class="grid-4">
           <div class="card" v-for="p in overview.pools" :key="p.pool_id">
             <div class="card-title">
               <span class="mono">{{ p.pool_id }}</span>
-              <span v-if="p.is_disabled" class="pill danger">周池锁定</span>
+              <span v-if="p.is_disabled" class="pill danger">{{ T.lockedByWeekly }}</span>
               <span v-else class="pill" :class="p.remaining_fraction < 0.2 ? 'danger' : p.remaining_fraction < 0.5 ? 'warn' : 'ok'">
                 {{ (p.remaining_fraction * 100).toFixed(1) }}%
               </span>
@@ -344,37 +506,37 @@ onMounted(checkAuthAndLoad);
               ></div>
             </div>
             <div class="muted" style="display: flex; justify-content: space-between; margin-top: 6px;">
-              <span>重置: <strong class="mono">{{ formatCountdown(p.reset_at) }}</strong></span>
-              <span v-if="p.eta_empty_seconds">燃尽预计: <strong class="mono">{{ Math.round(p.eta_empty_seconds / 3600) }}h</strong></span>
+              <span>{{ T.resetLabel }}: <strong class="mono">{{ formatCountdown(p.reset_at) }}</strong></span>
+              <span v-if="p.eta_empty_seconds">{{ T.etaLabel }}: <strong class="mono">{{ Math.round(p.eta_empty_seconds / 3600) }}h</strong></span>
             </div>
           </div>
         </section>
 
         <section class="grid-4">
           <div class="card">
-            <div class="muted">本周期等效 API 总额</div>
+            <div class="muted">{{ T.apiEquivTotal }}</div>
             <div class="mono" style="font-size: 26px; font-weight: 700;">${{ overview.total_cost_usd }}</div>
           </div>
           <div class="card">
-            <div class="muted">Prompt Cache 节省率</div>
+            <div class="muted">{{ T.cacheSavings }}</div>
             <div class="mono" style="font-size: 26px; font-weight: 700; color: var(--ok);">{{ overview.cache_savings_pct }}%</div>
           </div>
           <div class="card">
-            <div class="muted">未归因幽灵差值</div>
+            <div class="muted">{{ T.ghostGap }}</div>
             <div class="mono" style="font-size: 26px; font-weight: 700;" :style="{ color: overview.ghost_gap_pct > 5 ? 'var(--warn)' : 'var(--text)' }">
               {{ overview.ghost_gap_pct }}%
             </div>
           </div>
           <div class="card">
-            <div class="muted">成员人数</div>
+            <div class="muted">{{ T.memberCount }}</div>
             <div class="mono" style="font-size: 26px; font-weight: 700;">{{ overview.members.length }}</div>
           </div>
         </section>
 
         <section class="card">
           <h3 class="card-title">
-            <span>成员校准后占池比例（含公平份额虚线）</span>
-            <span class="muted">已按模型扣池倍率校准</span>
+            <span>{{ T.memberShareTitle }}</span>
+            <span class="muted">{{ T.calibratedHint }}</span>
           </h3>
           <div v-for="m in overview.members" :key="m.id" style="margin-bottom: 14px;">
             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 13px;">
@@ -420,13 +582,32 @@ onMounted(checkAuthAndLoad);
           </div>
         </section>
 
+        <section v-else-if="viewerRole === 'member' && !demo" class="card">
+          <h3 class="card-title">
+            <span>绑定我的其他电脑或 SSH Host</span>
+            <button class="btn btn-primary" @click="createSelfInvite">生成 15 分钟一次性绑定 URI</button>
+          </h3>
+          <div v-if="selfInvite" class="code-block mono" style="margin-top: 8px;">
+            agyfd join "{{ selfInvite.join_uri }}"
+          </div>
+        </section>
+
         <section class="grid-2">
           <div class="card" v-for="m in membersData.members" :key="m.id">
             <div class="card-title">
               <span>{{ m.display_name }}</span>
-              <span class="pill" :class="m.status === 'active' ? 'ok' : 'warn'">
-                份额 {{ m.fair_share_pct }}% · {{ m.status }}
-              </span>
+              <div style="display: flex; gap: 6px; align-items: center;">
+                <span class="pill" :class="m.status === 'active' ? 'ok' : 'warn'">
+                  份额 {{ m.fair_share_pct }}% · {{ m.status }}
+                </span>
+                <button
+                  v-if="viewerRole === 'admin' && !demo"
+                  class="btn"
+                  @click="waiveMember(m.id, m.display_name)"
+                >
+                  豁免 6h
+                </button>
+              </div>
             </div>
             <table>
               <thead>
@@ -436,6 +617,7 @@ onMounted(checkAuthAndLoad);
                   <th>账号模式</th>
                   <th>Hooks</th>
                   <th>最近心跳</th>
+                  <th v-if="viewerRole === 'admin' && !demo">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -449,9 +631,12 @@ onMounted(checkAuthAndLoad);
                   </td>
                   <td>{{ d.hooks_active ? '✅' : '—' }}</td>
                   <td class="mono muted">{{ formatAgo(d.last_heartbeat_at) }}</td>
+                  <td v-if="viewerRole === 'admin' && !demo">
+                    <button class="btn" @click="revokeDevice(d.id, d.device_name)">吊销</button>
+                  </td>
                 </tr>
                 <tr v-if="!m.devices?.length">
-                  <td colspan="5" class="muted">尚未绑定设备</td>
+                  <td :colspan="viewerRole === 'admin' && !demo ? 6 : 5" class="muted">尚未绑定设备</td>
                 </tr>
               </tbody>
             </table>
@@ -461,6 +646,18 @@ onMounted(checkAuthAndLoad);
 
       <!-- 3. Analytics -->
       <template v-else-if="activeTab === 'analytics' && analyticsData">
+        <div style="display: flex; justify-content: flex-end; gap: 6px;">
+          <button
+            v-for="d in [7, 14, 30]"
+            :key="d"
+            class="btn"
+            :class="{ 'btn-primary': analyticsDays === d }"
+            @click="analyticsDays = d"
+          >
+            {{ d }}d
+          </button>
+        </div>
+
         <section class="grid-2">
           <div class="card">
             <h3 class="card-title">每日 Token 四分类堆叠</h3>
@@ -604,10 +801,11 @@ onMounted(checkAuthAndLoad);
               <option value="gemini">gemini</option>
               <option value="claude">claude</option>
             </select>
-            <input v-model.number="priceForm.input_per_m_usd" type="number" step="0.1" placeholder="In $/1M" style="width: 95px;" />
-            <input v-model.number="priceForm.cache_read_per_m_usd" type="number" step="0.05" placeholder="CacheR $/1M" style="width: 110px;" />
-            <input v-model.number="priceForm.output_per_m_usd" type="number" step="0.5" placeholder="Out $/1M" style="width: 95px;" />
-            <input v-model.number="priceForm.pool_weight_multiplier" type="number" step="0.1" placeholder="倍率" style="width: 85px;" />
+            <input v-model.number="priceForm.input_per_m_usd" type="number" step="0.1" placeholder="In $/1M" title="Input $/1M" style="width: 90px;" />
+            <input v-model.number="priceForm.cache_write_per_m_usd" type="number" step="0.1" placeholder="CacheW $/1M" title="Cache Write $/1M" style="width: 105px;" />
+            <input v-model.number="priceForm.cache_read_per_m_usd" type="number" step="0.05" placeholder="CacheR $/1M" title="Cache Read $/1M" style="width: 105px;" />
+            <input v-model.number="priceForm.output_per_m_usd" type="number" step="0.5" placeholder="Out $/1M" title="Output $/1M" style="width: 90px;" />
+            <input v-model.number="priceForm.pool_weight_multiplier" type="number" step="0.1" placeholder="倍率" title="Pool Multiplier" style="width: 80px;" />
             <button class="btn btn-primary" @click="submitPricing">保存并重算历史</button>
           </div>
         </section>
@@ -622,6 +820,7 @@ onMounted(checkAuthAndLoad);
                 <th>标准 Input / Output ($/1M)</th>
                 <th>长上下文 >=200k ($/1M)</th>
                 <th>扣池倍率</th>
+                <th v-if="viewerRole === 'admin' && !demo">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -631,6 +830,9 @@ onMounted(checkAuthAndLoad);
                 <td class="mono">${{ (r.input_per_m_micro_usd / 1e6).toFixed(2) }} / ${{ (r.output_per_m_micro_usd / 1e6).toFixed(2) }}</td>
                 <td class="mono">${{ (r.input_gt200k_per_m_micro_usd / 1e6).toFixed(2) }} / ${{ (r.output_gt200k_per_m_micro_usd / 1e6).toFixed(2) }}</td>
                 <td class="mono"><strong>{{ r.pool_weight_multiplier }}x</strong></td>
+                <td v-if="viewerRole === 'admin' && !demo">
+                  <button class="btn" @click="selectRuleForEdit(r)">编辑</button>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -640,7 +842,10 @@ onMounted(checkAuthAndLoad);
       <!-- 6. Settings & Alerts -->
       <template v-else-if="activeTab === 'settings' && settingsData">
         <section class="card">
-          <h3 class="card-title">系统规则与客户端门禁</h3>
+          <h3 class="card-title">
+            <span>系统规则与客户端门禁</span>
+            <button v-if="viewerRole === 'admin' && !demo" class="btn" @click="downloadBackup">导出 JSON 备份</button>
+          </h3>
           <div class="form-row">
             <label class="muted">最低客户端版本 (HTTP 426):</label>
             <input v-model="settingsData.settings.min_client_version" style="width: 110px;" />
@@ -670,12 +875,12 @@ onMounted(checkAuthAndLoad);
             </select>
             <input v-model="alertForm.name" placeholder="通道名称" />
             <input v-model="alertForm.webhook_url" placeholder="Webhook URL" style="min-width: 280px;" />
-            <input v-model="alertForm.secret" placeholder="Secret / TG chat_id (可选)" />
+            <input v-model="alertForm.secret" placeholder="加签 Secret / TG chat_id (可选)" />
             <button class="btn btn-primary" @click="addAlertChannel">添加通道</button>
           </div>
           <table>
             <thead>
-              <tr><th>名称</th><th>平台</th><th>低余量阈值</th><th>状态</th></tr>
+              <tr><th>名称</th><th>平台</th><th>低余量阈值</th><th>状态</th><th>操作</th></tr>
             </thead>
             <tbody>
               <tr v-for="a in settingsData.alerts" :key="a.id">
@@ -683,9 +888,13 @@ onMounted(checkAuthAndLoad);
                 <td><span class="pill">{{ a.provider }}</span></td>
                 <td class="mono">{{ a.low_quota_threshold_pct }}%</td>
                 <td><span class="pill ok">{{ a.enabled ? 'enabled' : 'disabled' }}</span></td>
+                <td style="display: flex; gap: 6px;">
+                  <button class="btn" @click="testAlertChannel(a.id)">测试</button>
+                  <button class="btn" @click="deleteAlertChannel(a.id)">删除</button>
+                </td>
               </tr>
               <tr v-if="!settingsData.alerts?.length">
-                <td colspan="4" class="muted">尚未配置通知渠道。</td>
+                <td colspan="5" class="muted">尚未配置通知渠道。</td>
               </tr>
             </tbody>
           </table>

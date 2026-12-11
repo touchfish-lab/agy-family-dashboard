@@ -55,10 +55,26 @@ export const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE TABLE IF NOT EXISTS auth_sessions (
     session_sha256 TEXT PRIMARY KEY,
-    member_id TEXT NOT NULL REFERENCES members(id),
+    member_id TEXT REFERENCES members(id),
     role TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_heartbeats (
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    bucket_15m INTEGER NOT NULL,
+    member_id TEXT NOT NULL REFERENCES members(id),
+    PRIMARY KEY (device_id, bucket_15m)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_heartbeats_bucket ON device_heartbeats(bucket_15m)`,
+  `CREATE TABLE IF NOT EXISTS calibration_recommendations (
+    model_id TEXT PRIMARY KEY,
+    pool_id TEXT NOT NULL,
+    current_multiplier REAL NOT NULL,
+    suggested_multiplier REAL NOT NULL,
+    sample_count INTEGER NOT NULL,
+    estimated_pool_usd INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS usage_buckets_15m (
     device_id TEXT NOT NULL REFERENCES devices(id),
@@ -338,8 +354,11 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
   }
 
   const now = Math.floor(Date.now() / 1000);
+  const existingSalt = await db.queryOne<{ value: string }>(
+    `SELECT value FROM system_settings WHERE key = 'family_salt'`,
+  );
   const defaults: Array<[string, string]> = [
-    ['family_salt', randomTokenHex(16)],
+    ...(existingSalt ? [] : ([['family_salt', randomTokenHex(16)]] as Array<[string, string]>)),
     ['min_client_version', '0.1.0'],
     ['guardrail_mode', 'enforce'], // 'enforce' | 'observe_only'
     ['unknown_account_policy', 'family'], // 'family' | 'exempt'
@@ -347,16 +366,13 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
     ['quota_retention_days', '90'],
   ];
 
-  for (const [k, v] of defaults) {
-    await db.execute(
-      `INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)`,
-      [k, v, now],
-    );
-  }
-
-  for (const seed of DEFAULT_PRICING_SEEDS) {
-    await db.execute(
-      `INSERT OR IGNORE INTO pricing_rules (
+  const seedStatements = [
+    ...defaults.map(([k, v]) => ({
+      sql: `INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)`,
+      params: [k, v, now],
+    })),
+    ...DEFAULT_PRICING_SEEDS.map((seed) => ({
+      sql: `INSERT OR IGNORE INTO pricing_rules (
         model_id, effective_from, pool_id,
         input_per_m_micro_usd, cache_write_per_m_micro_usd,
         cache_read_per_m_micro_usd, output_per_m_micro_usd,
@@ -364,7 +380,7 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
         cache_read_gt200k_per_m_micro_usd, output_gt200k_per_m_micro_usd,
         pool_weight_multiplier, source_note
       ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+      params: [
         seed.model_id,
         seed.pool_id,
         seed.input,
@@ -378,6 +394,7 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
         seed.pool_weight_multiplier,
         seed.source_note,
       ],
-    );
-  }
+    })),
+  ];
+  await db.batch(seedStatements);
 }

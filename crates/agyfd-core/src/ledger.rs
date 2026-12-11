@@ -160,11 +160,12 @@ impl LocalLedger {
         self.set_kv("dynamic_model_map", &serde_json::to_string(map)?)
     }
 
-    pub fn is_file_unchanged(&self, fp: &FileFingerprint) -> Result<bool> {
+    /// Returns `Some(cascade_id)` if the file fingerprint matches the last scan, or `None` if modified/new.
+    pub fn get_unchanged_cascade_id(&self, fp: &FileFingerprint) -> Result<Option<String>> {
         let row = self
             .conn
             .query_row(
-                "SELECT inode, db_size, db_mtime_ns, wal_size, wal_mtime_ns FROM file_fingerprints WHERE path_hash = ?1",
+                "SELECT inode, db_size, db_mtime_ns, wal_size, wal_mtime_ns, cascade_id FROM file_fingerprints WHERE path_hash = ?1",
                 [&fp.path_hash],
                 |r| {
                     Ok((
@@ -173,20 +174,34 @@ impl LocalLedger {
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)? as u64,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )
             .optional()?;
 
-        Ok(matches!(
-            row,
-            Some((inode, db_size, db_mtime_ns, wal_size, wal_mtime_ns))
+        match row {
+            Some((inode, db_size, db_mtime_ns, wal_size, wal_mtime_ns, cascade_id))
                 if inode == fp.inode
                     && db_size == fp.db_size
                     && db_mtime_ns == fp.db_mtime_ns
                     && wal_size == fp.wal_size
-                    && wal_mtime_ns == fp.wal_mtime_ns
-        ))
+                    && wal_mtime_ns == fp.wal_mtime_ns =>
+            {
+                Ok(Some(cascade_id))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn is_file_unchanged(&self, fp: &FileFingerprint) -> Result<bool> {
+        Ok(self.get_unchanged_cascade_id(fp)?.is_some())
+    }
+
+    /// Clears cached file fingerprints so the next sync performs a full rescan (used by `force_rescan`).
+    pub fn clear_file_fingerprints(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM file_fingerprints", [])?;
+        Ok(())
     }
 
     /// Ingests newly scanned DB results into the persistent ledger.
@@ -411,7 +426,13 @@ impl LocalLedger {
             "INSERT INTO sync_queue (payload_json, attempts, next_retry_at, created_at) VALUES (?1, 0, ?2, ?2)",
             params![json, now_sec],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = self.conn.last_insert_rowid();
+        // Bound offline queue size to prevent unbounded growth during extended outages
+        self.conn.execute(
+            "DELETE FROM sync_queue WHERE id NOT IN (SELECT id FROM sync_queue ORDER BY id DESC LIMIT 50)",
+            [],
+        )?;
+        Ok(id)
     }
 
     pub fn due_queued_payloads(&self, now_sec: i64) -> Result<Vec<(i64, String, u32)>> {

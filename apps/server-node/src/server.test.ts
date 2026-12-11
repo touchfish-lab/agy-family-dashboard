@@ -159,6 +159,86 @@ describe('agy-family-dashboard server end-to-end flow', () => {
     const redeem2 = await app.request(ticketPath);
     assert.equal(redeem2.status, 401);
 
+    // 7. Security: spoofed Cf-Access-Authenticated-User-Email MUST NOT bypass auth by default
+    const spoofRes = await app.request('/api/v1/dashboard/overview', {
+      headers: { 'Cf-Access-Authenticated-User-Email': 'alice@gmail.com' },
+    });
+    assert.equal(spoofRes.status, 401);
+
+    // 8. Security: SSRF private/loopback webhook URLs MUST be rejected
+    const ssrfRes = await app.request('/api/v1/admin/alerts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'secret-admin-key' },
+      body: JSON.stringify({
+        provider: 'discord',
+        name: 'bad',
+        webhook_url: 'http://169.254.169.254/latest/meta-data/',
+      }),
+    });
+    assert.equal(ssrfRes.status, 400);
+
+    // 9. Admin login issues HttpOnly session cookie, and logout invalidates it
+    const loginRes = await app.request('/api/v1/auth/admin-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ admin_key: 'secret-admin-key' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.ok(adminCookie.startsWith('agyfd_session='));
+
+    const meRes = await app.request('/api/v1/auth/me', {
+      headers: { Cookie: adminCookie },
+    });
+    const meJson = (await meRes.json()) as { authenticated: boolean; role: string };
+    assert.equal(meJson.authenticated, true);
+    assert.equal(meJson.role, 'admin');
+
+    await app.request('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    const meAfterLogout = await app.request('/api/v1/auth/me', {
+      headers: { Cookie: adminCookie },
+    });
+    const meAfterJson = (await meAfterLogout.json()) as { authenticated: boolean };
+    assert.equal(meAfterJson.authenticated, false);
+
+    // 10. Calibration & ghost drop detection with historical device_heartbeats + backfill resolution
+    const oldStart = Math.floor(Date.now() / 1000) - 7200;
+    const oldEnd = oldStart + 1800;
+    const oldBucket = Math.floor(oldStart / 900) * 900;
+    await db.execute(
+      `INSERT INTO device_heartbeats (device_id, bucket_15m, member_id) VALUES (?, ?, ?)`,
+      [joined.device_id, oldBucket, inv.member_id],
+    );
+    await db.execute(
+      `INSERT INTO quota_snapshots (captured_at, source_device_id, pool_id, remaining_fraction, is_disabled, is_outlier, source)
+       VALUES (?, ?, 'claude_weekly', 0.90, 0, 0, 'agy_cli')`,
+      [oldStart, joined.device_id],
+    );
+    await db.execute(
+      `INSERT INTO quota_snapshots (captured_at, source_device_id, pool_id, remaining_fraction, is_disabled, is_outlier, source)
+       VALUES (?, ?, 'claude_weekly', 0.80, 0, 0, 'agy_cli')`,
+      [oldEnd, joined.device_id],
+    );
+    const calRes = await app.request('/api/v1/admin/calibrate', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': 'secret-admin-key' },
+    });
+    const calJson = (await calRes.json()) as { new_audit_events: number };
+    assert.equal(calJson.new_audit_events, 1);
+
+    const auditRes = await app.request('/api/v1/dashboard/audit', {
+      headers: { 'X-Admin-Key': 'secret-admin-key' },
+    });
+    const auditJson = (await auditRes.json()) as {
+      ghost_hints: Array<{ member_id: string; online_overlap_count: number }>;
+    };
+    assert.equal(auditJson.ghost_hints.length, 1);
+    assert.equal(auditJson.ghost_hints[0].member_id, inv.member_id);
+    assert.equal(auditJson.ghost_hints[0].online_overlap_count, 1);
+
     db.close();
   });
 });

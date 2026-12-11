@@ -1,4 +1,6 @@
 import type { SqlDriver } from './db.js';
+import { LATEST_PRICING_JOIN_SQL } from './pricing.js';
+import { checkAndSendGhostDropAlerts } from './alerts.js';
 
 export interface CalibrationRecommendation {
   model_id: string;
@@ -57,16 +59,19 @@ export async function detectQuotaOutlier(
 
   if (recent.length < 2) return false;
   const sorted = recent.map((r) => r.remaining_fraction).sort((a, b) => a - b);
-  const median = sorted[Math.floor(sorted.length / 2)];
-  return Math.abs(remainingFraction - median) > 0.35;
+  const medianVal = sorted[Math.floor(sorted.length / 2)];
+  return Math.abs(remainingFraction - medianVal) > 0.35;
 }
 
 /**
  * Runs periodic calibration & anti-tamper audit (invoked by CF Cron, Node interval, or admin button):
- * 1. Cross-step full-interval single-user/single-model multiplier estimation (immune to 20% coarse step jumps)
+ * 1. Cross-step full-interval single-user/single-model multiplier estimation (detects coarse 20% steps
+ *    and requires >=2 jumps when quantized, avoiding "last straw" misattribution)
  * 2. Requires >= 3 independent anomalous windows before raising `rate.underreport`
- * 3. Detects finalized ghost drops (delta Q >= 3% with zero reported cost after 20m grace)
+ * 3. Detects finalized ghost drops (delta Q >= 5% with zero reported cost after 20m grace) using
+ *    historical `device_heartbeats` for accurate 14-day online member intersection
  * 4. Auto-resolves prior ghost_drop events if delayed backfill data arrived
+ * 5. Persists recommendations into `calibration_recommendations` so `/dashboard/audit` renders them
  */
 export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
   recommendations: CalibrationRecommendation[];
@@ -96,7 +101,7 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
     const row = await db.queryOne<{ total_cost: number }>(
       `SELECT COALESCE(SUM(u.computed_cost_micro_usd), 0) AS total_cost
        FROM usage_buckets_15m u
-       LEFT JOIN pricing_rules p ON p.model_id = u.model_id AND p.effective_from = 0
+       ${LATEST_PRICING_JOIN_SQL}
        WHERE u.bucket_15m >= ? AND u.bucket_15m <= ?
          AND COALESCE(p.pool_id, 'gemini') = ?`,
       [ev.window_start - 900, ev.window_end + 900, poolFamily],
@@ -130,22 +135,45 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
 
     if (snaps.length < 2) continue;
 
-    // Build jump-to-jump intervals where delta_q >= 0.03 (avoids 20% coarse-step straw attribution)
+    // Detect whether this pool reports coarse quantized steps (e.g. 20% increments)
+    const nonZeroDrops: number[] = [];
+    for (let i = 1; i < snaps.length; i++) {
+      const diff = snaps[i - 1].remaining_fraction - snaps[i].remaining_fraction;
+      if (diff > 0.005) nonZeroDrops.push(diff);
+    }
+    const isCoarseStep =
+      nonZeroDrops.length >= 2 &&
+      nonZeroDrops.every((d) => Math.abs(Math.round(d * 5) / 5 - d) < 0.025 && d >= 0.15);
+
     const modelSamples = new Map<string, number[]>(); // model_id -> array of drop_per_usd
     const memberRates = new Map<string, number[]>(); // member_id -> array of drop_per_weighted_usd
 
     let anchor = snaps[0];
+    let prevSnap = snaps[0];
+    let stepJumpsInWindow = 0;
+
     for (let i = 1; i < snaps.length; i++) {
       const cur = snaps[i];
       // Reset detected if fraction jumped upward
-      if (cur.remaining_fraction > anchor.remaining_fraction + 0.02) {
+      if (cur.remaining_fraction > prevSnap.remaining_fraction + 0.02) {
         anchor = cur;
+        prevSnap = cur;
+        stepJumpsInWindow = 0;
         continue;
       }
+
+      if (prevSnap.remaining_fraction - cur.remaining_fraction >= 0.01) {
+        stepJumpsInWindow++;
+      }
+      prevSnap = cur;
+
       const deltaQ = anchor.remaining_fraction - cur.remaining_fraction;
       if (deltaQ < 0.03) {
         continue;
       }
+      // For coarse quantized pools (e.g. 20% steps), require spanning >= 2 jumps for calibration
+      // so the "last straw" member isn't misattributed the whole 20% block.
+      const readyForCalibration = !isCoarseStep || (stepJumpsInWindow >= 2 && deltaQ >= 0.05);
 
       const wStart = Math.floor(anchor.captured_at / 900) * 900;
       const wEnd = Math.ceil(cur.captured_at / 900) * 900;
@@ -161,7 +189,7 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
                 COALESCE(p.pool_weight_multiplier, 1.0) AS weight
          FROM usage_buckets_15m u
          JOIN devices d ON d.id = u.device_id
-         LEFT JOIN pricing_rules p ON p.model_id = u.model_id AND p.effective_from = 0
+         ${LATEST_PRICING_JOIN_SQL}
          WHERE u.bucket_15m >= ? AND u.bucket_15m <= ?
            AND COALESCE(p.pool_id, 'gemini') = ?
          GROUP BY d.member_id, u.model_id`,
@@ -171,18 +199,18 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
       const totalCostUsd = usage.reduce((acc, r) => acc + r.cost_micro_usd / 1_000_000, 0);
 
       if (totalCostUsd === 0 && deltaQ >= 0.05) {
-        // Check if already recorded for this interval
         const exists = await db.queryOne<{ id: number }>(
           `SELECT id FROM audit_events
            WHERE event_type = 'ghost_drop' AND pool_id = ? AND window_start = ? AND window_end = ?`,
           [poolId, anchor.captured_at, cur.captured_at],
         );
         if (!exists) {
-          const onlineDevices = await db.query<{ device_id: string; member_id: string }>(
-            `SELECT id AS device_id, member_id
-             FROM devices
-             WHERE revoked_at IS NULL AND last_heartbeat_at >= ? AND last_heartbeat_at <= ?`,
-            [anchor.captured_at - 900, cur.captured_at + 900],
+          // Use historical 15m device_heartbeats to know who was actually online during [wStart, wEnd]
+          const onlineMembers = await db.query<{ member_id: string }>(
+            `SELECT DISTINCT member_id
+             FROM device_heartbeats
+             WHERE bucket_15m >= ? AND bucket_15m <= ?`,
+            [wStart - 900, wEnd + 900],
           );
           await db.execute(
             `INSERT INTO audit_events (
@@ -196,14 +224,24 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
               `${poolId} 掉额 ${(deltaQ * 100).toFixed(1)}% 但同期上报增量为 0`,
               JSON.stringify({
                 delta_q: Number(deltaQ.toFixed(4)),
-                online_member_ids: [...new Set(onlineDevices.map((d) => d.member_id))],
+                online_member_ids: onlineMembers.map((d) => d.member_id),
               }),
               now,
             ],
           );
           newAuditEvents++;
+          await checkAndSendGhostDropAlerts(db, poolId, deltaQ, anchor.captured_at, cur.captured_at);
         }
-      } else if (totalCostUsd >= 0.5) {
+        anchor = cur;
+        stepJumpsInWindow = 0;
+        continue;
+      }
+
+      if (!readyForCalibration) {
+        continue;
+      }
+
+      if (totalCostUsd >= 0.5) {
         const distinctMembers = new Set(usage.map((u) => u.member_id));
         const distinctModels = new Set(usage.map((u) => u.model_id));
 
@@ -229,6 +267,7 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
       }
 
       anchor = cur;
+      stepJumpsInWindow = 0;
     }
 
     // Compute relative model weight recommendations using median drop-per-USD
@@ -294,6 +333,34 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
     }
   }
 
+  // Persist recommendations so GET /api/v1/dashboard/audit always shows the latest calibration results
+  if (recommendations.length > 0) {
+    await db.batch(
+      recommendations.map((rec) => ({
+        sql: `INSERT INTO calibration_recommendations (
+          model_id, pool_id, current_multiplier, suggested_multiplier,
+          sample_count, estimated_pool_usd, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(model_id) DO UPDATE SET
+          pool_id = excluded.pool_id,
+          current_multiplier = excluded.current_multiplier,
+          suggested_multiplier = excluded.suggested_multiplier,
+          sample_count = excluded.sample_count,
+          estimated_pool_usd = excluded.estimated_pool_usd,
+          updated_at = excluded.updated_at`,
+        params: [
+          rec.model_id,
+          rec.pool_id,
+          rec.current_multiplier,
+          rec.suggested_multiplier,
+          rec.sample_count,
+          rec.estimated_pool_usd,
+          now,
+        ],
+      })),
+    );
+  }
+
   return { recommendations, new_audit_events: newAuditEvents, resolved_by_backfill: resolvedByBackfill };
 }
 
@@ -338,7 +405,9 @@ export async function computeGhostIntersection(db: SqlDriver): Promise<GhostInte
 }
 
 /**
- * Computes the Fair-Use Budget Guardrail Tier (0..3) for a specific member.
+ * Computes the Fair-Use Budget Guardrail Tier (0..3) for a specific member,
+ * evaluated per pool family (`gemini` vs `claude`) and scaled by actual pool consumption
+ * so the first active member in a fresh period is never falsely locked.
  */
 export async function evaluateMemberGuardrail(
   db: SqlDriver,
@@ -366,75 +435,120 @@ export async function evaluateMemberGuardrail(
     [memberId, now],
   );
 
-  // Latest lowest active pool remaining fraction
-  const latestPools = await db.query<{
+  // Latest active (non-outlier, non-disabled) snapshot per pool_id, deduplicated by MAX(id)
+  const latestPoolsRaw = await db.query<{
+    id: number;
     pool_id: string;
     remaining_fraction: number;
     reset_at: number | null;
   }>(
-    `SELECT q.pool_id, q.remaining_fraction, q.reset_at
+    `SELECT q.id, q.pool_id, q.remaining_fraction, q.reset_at
      FROM quota_snapshots q
      INNER JOIN (
        SELECT pool_id, MAX(captured_at) AS max_ts
        FROM quota_snapshots
        WHERE is_outlier = 0 AND is_disabled = 0
        GROUP BY pool_id
-     ) latest ON latest.pool_id = q.pool_id AND latest.max_ts = q.captured_at`,
+     ) latest ON latest.pool_id = q.pool_id AND latest.max_ts = q.captured_at
+     WHERE q.is_outlier = 0 AND q.is_disabled = 0
+     ORDER BY q.id DESC`,
   );
-
-  let minPoolRemPct = 100;
-  let nearestReset: number | null = null;
-  for (const p of latestPools) {
-    const pct = p.remaining_fraction * 100;
-    if (pct < minPoolRemPct) {
-      minPoolRemPct = pct;
-      nearestReset = p.reset_at;
+  const latestPoolById = new Map<string, { remaining_fraction: number; reset_at: number | null }>();
+  for (const row of latestPoolsRaw) {
+    if (!latestPoolById.has(row.pool_id)) {
+      latestPoolById.set(row.pool_id, {
+        remaining_fraction: row.remaining_fraction,
+        reset_at: row.reset_at,
+      });
     }
   }
 
-  // Member's calibrated weighted usage percentage in the last 7d
+  // Member's calibrated weighted usage per pool family in the last 7d
   const since7d = now - 7 * 86400;
-  const totals = await db.query<{ member_id: string; weighted_cost: number }>(
+  const totals = await db.query<{ member_id: string; pool_family: string; weighted_cost: number }>(
     `SELECT d.member_id,
+            COALESCE(p.pool_id, 'gemini') AS pool_family,
             SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)) AS weighted_cost
      FROM usage_buckets_15m u
      JOIN devices d ON d.id = u.device_id
-     LEFT JOIN pricing_rules p ON p.model_id = u.model_id AND p.effective_from = 0
+     ${LATEST_PRICING_JOIN_SQL}
      WHERE u.bucket_15m >= ?
-     GROUP BY d.member_id`,
+     GROUP BY d.member_id, pool_family`,
     [since7d],
   );
 
-  const sumAll = totals.reduce((acc, r) => acc + r.weighted_cost, 0);
-  const myWeighted = totals.find((t) => t.member_id === memberId)?.weighted_cost ?? 0;
-  const myPct = sumAll > 0 ? (myWeighted / sumAll) * 100 : 0;
+  let worstTier = 0;
+  let worstMyPct = 0;
+  let worstPoolRemPct = 100;
+  let worstReset: number | null = null;
+  let worstMessage: string | null = null;
 
-  let tier = 0;
-  let message: string | null = null;
+  for (const family of ['gemini', 'claude'] as const) {
+    const familyRows = totals.filter((t) => t.pool_family === family);
+    const sumFamily = familyRows.reduce((acc, r) => acc + r.weighted_cost, 0);
+    const myFamilyWeighted = familyRows.find((t) => t.member_id === memberId)?.weighted_cost ?? 0;
+    const rawSharePct = sumFamily > 0 ? (myFamilyWeighted / sumFamily) * 100 : 0;
 
-  if (!observeOnly && !waiver) {
-    if (myPct >= hardCap && minPoolRemPct < 15) {
-      tier = 3;
-      message = `已达红线保护 (Tier 3)：个人占比 ${myPct.toFixed(1)}% (硬上限 ${hardCap}%) 且共享池余量仅剩 ${minPoolRemPct.toFixed(1)}%。`;
-    } else if (myPct >= fairShare && minPoolRemPct < 50) {
-      tier = 2;
-      message = `已触发超额确认锁 (Tier 2)：个人占比 ${myPct.toFixed(1)}% (公平份额 ${fairShare}%) 且共享池余量 ${minPoolRemPct.toFixed(1)}%，输入 /afd confirm-burst 可应急放行 1 小时。`;
-    } else if (myPct >= fairShare * 0.8) {
-      tier = 1;
-      message = `> **agyfd 预算提醒**：本周期个人占比 ${myPct.toFixed(1)}%（份额线 ${fairShare}%），共享池最低余量 ${minPoolRemPct.toFixed(1)}%。`;
+    // Lowest remaining fraction among pools belonging to this family
+    let familyPoolRemPct = 100;
+    let familyReset: number | null = null;
+    for (const [pid, snap] of latestPoolById.entries()) {
+      if (!pid.startsWith(family)) continue;
+      const pct = snap.remaining_fraction * 100;
+      if (pct < familyPoolRemPct) {
+        familyPoolRemPct = pct;
+        familyReset = snap.reset_at;
+      }
     }
-  } else if (myPct >= fairShare * 0.8) {
-    tier = 1;
-    message = `> **agyfd 观测提醒**：本周期个人占比 ${myPct.toFixed(1)}%（份额线 ${fairShare}%），共享池最低余量 ${minPoolRemPct.toFixed(1)}%。`;
+
+    // Effective share of the *entire* pool consumed by this member = rawSharePct * poolConsumedFraction.
+    // This prevents locking the very first active user of a fresh cycle (who has 100% of 1% spent).
+    const poolConsumedFrac = Math.max(0, Math.min(1, (100 - familyPoolRemPct) / 100));
+    const effectivePoolUsagePct = rawSharePct * poolConsumedFrac;
+
+    if (familyPoolRemPct < worstPoolRemPct) {
+      worstPoolRemPct = familyPoolRemPct;
+      worstReset = familyReset;
+    }
+    if (effectivePoolUsagePct > worstMyPct) {
+      worstMyPct = effectivePoolUsagePct;
+    }
+
+    let tier = 0;
+    let msg: string | null = null;
+
+    if (!observeOnly && !waiver) {
+      if (effectivePoolUsagePct >= hardCap && familyPoolRemPct < 15) {
+        tier = 3;
+        msg = `已达红线保护 (Tier 3 · ${family})：个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}% (硬上限 ${hardCap}%) 且共享池余量仅剩 ${familyPoolRemPct.toFixed(1)}%。`;
+      } else if (effectivePoolUsagePct >= fairShare && familyPoolRemPct < 50) {
+        tier = 2;
+        msg = `已触发超额确认锁 (Tier 2 · ${family})：个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}% (公平份额 ${fairShare}%) 且共享池余量 ${familyPoolRemPct.toFixed(1)}%，输入 /afd confirm-burst 可应急放行 1 小时。`;
+      } else if (effectivePoolUsagePct >= fairShare * 0.8) {
+        tier = 1;
+        msg = `> **agyfd 预算提醒 (${family})**：本周期个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}%（份额线 ${fairShare}%），共享池余量 ${familyPoolRemPct.toFixed(1)}%。`;
+      }
+    } else if (effectivePoolUsagePct >= fairShare * 0.8) {
+      tier = 1;
+      msg = `> **agyfd 观测提醒 (${family})**：本周期个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}%（份额线 ${fairShare}%），共享池余量 ${familyPoolRemPct.toFixed(1)}%。`;
+    }
+
+    if (tier > worstTier) {
+      worstTier = tier;
+      worstMyPct = effectivePoolUsagePct;
+      worstPoolRemPct = familyPoolRemPct;
+      worstReset = familyReset;
+      worstMessage = msg;
+    }
   }
 
   return {
-    tier,
+    tier: worstTier,
     member_share_pct: fairShare,
-    current_usage_pct: Number(myPct.toFixed(2)),
-    pool_remaining_pct: Number(minPoolRemPct.toFixed(2)),
-    reset_at: nearestReset,
-    message,
+    current_usage_pct: Number(worstMyPct.toFixed(2)),
+    pool_remaining_pct: Number(worstPoolRemPct.toFixed(2)),
+    reset_at: worstReset,
+    message: worstMessage,
     heavy_models: [
       'claude-opus-4-6-thinking',
       'claude-opus-5-5',

@@ -31,7 +31,8 @@ pub struct JoinResponse {
 #[derive(Debug, Deserialize)]
 pub struct SyncResponse {
     #[serde(default)]
-    pub _accepted_buckets: usize,
+    #[allow(dead_code)]
+    pub accepted_buckets: usize,
     pub guardrail: Option<CachedGuardrail>,
     pub family_salt: Option<String>,
     pub family_email_hmacs: Option<Vec<String>>,
@@ -74,14 +75,14 @@ fn url_decode_simple(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val as char);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val as char);
+            i += 3;
+            continue;
         } else if bytes[i] == b'+' {
             out.push(' ');
             i += 1;
@@ -154,6 +155,7 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
     // Acquire non-blocking single-instance lock so Stop Hook & 10m scheduler never collide.
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(ClientConfig::lock_path()?)?;
@@ -193,17 +195,17 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
     let dynamic_map = ledger.get_dynamic_model_map()?;
 
     let mut active_cascades = BTreeSet::new();
+    let mut skipped_busy = false;
     let mut health = ParserHealth::default();
     let mut unknown_models = BTreeSet::new();
 
     for db_path in &dbs {
         let Ok(fp) = compute_fingerprint(db_path) else {
+            skipped_busy = true;
             continue;
         };
-        if let Some(stem) = db_path.file_stem().and_then(|s| s.to_str()) {
-            active_cascades.insert(stem.to_string());
-        }
-        if ledger.is_file_unchanged(&fp)? {
+        if let Some(cached_cid) = ledger.get_unchanged_cascade_id(&fp)? {
+            active_cascades.insert(cached_cid);
             continue;
         }
         health.scanned_dbs += 1;
@@ -217,15 +219,21 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
                 }
                 ledger.ingest_scan_result(&res, account_mode, account_confidence, now_sec)?;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // DB may be temporarily locked (SQLITE_BUSY) or non-conversation DB; avoid false session.wipe
+                skipped_busy = true;
+            }
             Err(_) => {
+                skipped_busy = true;
                 health.parse_error_count += 1;
             }
         }
     }
     health.unknown_models = unknown_models.into_iter().collect();
 
-    ledger.reconcile_active_sessions(&active_cascades)?;
+    if !skipped_busy {
+        ledger.reconcile_active_sessions(&active_cascades)?;
+    }
 
     let dirty_buckets = ledger.load_dirty_buckets()?;
     let odometers = ledger.load_recent_odometers(now_sec - 86_400)?;
@@ -253,7 +261,8 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         .timeout(Duration::from_secs(20))
         .build()?;
 
-    // Drain any previously queued offline payloads first.
+    // Drain any previously queued offline transient payloads (e.g. quota snapshots) first.
+    let mut queue_blocked = false;
     for (qid, queued_json, attempts) in ledger.due_queued_payloads(now_sec)? {
         match send_raw_sync(&client, &cfg, &queued_json) {
             Ok(sr) => {
@@ -263,13 +272,34 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
             Err(SyncError::UpgradeRequired(msg)) => {
                 bail!("HTTP 426 Upgrade Required: {msg}");
             }
+            Err(SyncError::Permanent(msg)) => {
+                // Drop permanently rejected queued payload (e.g. revoked token / 400) so it does not loop forever
+                ledger.delete_queued_payload(qid)?;
+                bail!("sync permanently rejected by server: {msg}");
+            }
             Err(SyncError::Transient) => {
                 ledger.mark_queued_retry(qid, attempts, now_sec)?;
-                // Stop draining queue on network failure and queue current payload too.
-                let _ = ledger.enqueue_payload(&payload, now_sec);
-                return Ok(payload);
+                queue_blocked = true;
+                break;
             }
         }
+    }
+
+    // Dirty buckets stay in `dirty_buckets` until confirmed, so only enqueue transient quota snapshots
+    // (never duplicate `dirty_buckets` into `sync_queue`).
+    let enqueue_transient_if_needed = |ledger: &LocalLedger, payload: &SyncPayload| -> Result<()> {
+        if !payload.quota_snapshots.is_empty() {
+            let mut transient = payload.clone();
+            transient.buckets.clear();
+            ledger.enqueue_payload(&transient, now_sec)?;
+        }
+        Ok(())
+    };
+
+    if queue_blocked {
+        enqueue_transient_if_needed(&ledger, &payload)?;
+        let _ = lock_file.unlock();
+        return Ok(payload);
     }
 
     let body = serde_json::to_string(&payload)?;
@@ -281,8 +311,11 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         Err(SyncError::UpgradeRequired(msg)) => {
             bail!("HTTP 426 Upgrade Required: {msg}");
         }
+        Err(SyncError::Permanent(msg)) => {
+            bail!("sync permanently rejected by server: {msg}");
+        }
         Err(SyncError::Transient) => {
-            ledger.enqueue_payload(&payload, now_sec)?;
+            enqueue_transient_if_needed(&ledger, &payload)?;
         }
     }
 
@@ -292,6 +325,7 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
 
 enum SyncError {
     UpgradeRequired(String),
+    Permanent(String),
     Transient,
 }
 
@@ -315,6 +349,10 @@ fn send_raw_sync(
         let msg = resp.text().unwrap_or_else(|_| "client version outdated".to_string());
         return Err(SyncError::UpgradeRequired(msg));
     }
+    if status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429 {
+        let msg = resp.text().unwrap_or_else(|_| status.to_string());
+        return Err(SyncError::Permanent(format!("HTTP {}: {msg}", status.as_u16())));
+    }
     if !status.is_success() {
         return Err(SyncError::Transient);
     }
@@ -328,23 +366,23 @@ fn apply_sync_response(
     sr: SyncResponse,
 ) -> Result<()> {
     let mut cfg_changed = false;
-    if let Some(salt) = sr.family_salt {
-        if salt != cfg.family_salt {
-            cfg.family_salt = salt;
-            cfg_changed = true;
-        }
+    if let Some(salt) = sr.family_salt
+        && salt != cfg.family_salt
+    {
+        cfg.family_salt = salt;
+        cfg_changed = true;
     }
-    if let Some(hmacs) = sr.family_email_hmacs {
-        if hmacs != cfg.family_email_hmacs {
-            cfg.family_email_hmacs = hmacs;
-            cfg_changed = true;
-        }
+    if let Some(hmacs) = sr.family_email_hmacs
+        && hmacs != cfg.family_email_hmacs
+    {
+        cfg.family_email_hmacs = hmacs;
+        cfg_changed = true;
     }
-    if let Some(pol) = sr.unknown_account_policy {
-        if pol != cfg.unknown_account_policy {
-            cfg.unknown_account_policy = pol;
-            cfg_changed = true;
-        }
+    if let Some(pol) = sr.unknown_account_policy
+        && pol != cfg.unknown_account_policy
+    {
+        cfg.unknown_account_policy = pol;
+        cfg_changed = true;
     }
     if cfg_changed {
         cfg.save()?;
@@ -356,7 +394,11 @@ fn apply_sync_response(
         }
         ledger.set_cached_guardrail(&g)?;
     }
-    let _ = sr.pending_command;
+    if let Some(cmd) = sr.pending_command.as_deref()
+        && cmd == "force_rescan"
+    {
+        let _ = ledger.clear_file_fingerprints();
+    }
     Ok(())
 }
 
@@ -380,4 +422,20 @@ pub fn request_open_url() -> Result<String> {
         .and_then(|s| s.as_str())
         .map(str::to_string)
         .context("server response missing url")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_join_uri() {
+        let (server, code) = parse_join_uri(
+            "agyfd://join?server=https%3A%2F%2Ffam.example.com%2F&code=abc123",
+        )
+        .unwrap();
+        assert_eq!(server, "https://fam.example.com");
+        assert_eq!(code, "abc123");
+        assert!(parse_join_uri("https://example.com").is_err());
+    }
 }

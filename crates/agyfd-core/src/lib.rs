@@ -22,6 +22,7 @@ mod tests {
 
     /// Builds a synthetic Antigravity `gen_metadata.data` protobuf matching real 2.37.0 / 1.5.27 wire format,
     /// deliberately embedding sensitive canary secrets in sibling fields that must NEVER be extracted.
+    #[allow(clippy::too_many_arguments)]
     fn build_synthetic_gen_metadata(
         cascade_id: &str,
         response_id: &str,

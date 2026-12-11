@@ -1,8 +1,11 @@
 services:
   agy-family-dashboard:
+    image: ghcr.io/touchfish-lab/agy-family-dashboard:latest
     build: .
     container_name: agy-family-dashboard
     restart: unless-stopped
+    mem_limit: 384m
+    memswap_limit: 512m
     ports:
       - "127.0.0.1:8787:8787"
     environment:

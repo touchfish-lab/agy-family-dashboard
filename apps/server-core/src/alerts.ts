@@ -1,4 +1,5 @@
 import type { SqlDriver } from './db.js';
+import { LATEST_PRICING_JOIN_SQL } from './pricing.js';
 
 export interface AlertConfigRow {
   id: string;
@@ -13,6 +14,63 @@ export interface AlertConfigRow {
   low_quota_threshold_pct: number;
 }
 
+const encoder = new TextEncoder();
+
+function toBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+async function hmacSha256Base64(keyStr: string, msgStr: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(keyStr),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(msgStr));
+  return toBase64(sig);
+}
+
+/**
+ * Validates outbound webhook URLs to block non-HTTP(S) schemes and private/loopback/metadata SSRF targets.
+ */
+export function validateWebhookUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return { ok: false, error: 'invalid webhook URL' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'webhook URL must use http or https' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('127.') ||
+    host.startsWith('10.') ||
+    host.startsWith('169.254.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host)
+  ) {
+    return { ok: false, error: 'webhook URL must not point to private or loopback addresses' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 export async function dispatchAlert(
   db: SqlDriver,
   alert: AlertConfigRow,
@@ -21,6 +79,11 @@ export async function dispatchAlert(
   dedupKey?: string,
   cooldownSec = 3600,
 ): Promise<{ sent: boolean; reason?: string }> {
+  const checked = validateWebhookUrl(alert.webhook_url);
+  if (!checked.ok) {
+    return { sent: false, reason: checked.error };
+  }
+
   const now = Math.floor(Date.now() / 1000);
 
   if (dedupKey) {
@@ -34,10 +97,10 @@ export async function dispatchAlert(
   }
 
   let body: Record<string, unknown>;
-  let url = alert.webhook_url;
+  let url = checked.url;
 
   switch (alert.provider) {
-    case 'feishu':
+    case 'feishu': {
       body = {
         msg_type: 'interactive',
         card: {
@@ -45,19 +108,36 @@ export async function dispatchAlert(
           elements: [{ tag: 'markdown', content: markdownBody }],
         },
       };
+      if (alert.secret) {
+        const ts = String(now);
+        // Feishu custom bot signing: HMAC-SHA256(key = `${timestamp}\n${secret}`, data = "")
+        const sign = await hmacSha256Base64(`${ts}\n${alert.secret}`, '');
+        body.timestamp = ts;
+        body.sign = sign;
+      }
       break;
+    }
     case 'wecom':
       body = {
         msgtype: 'markdown',
         markdown: { content: `### ${title}\n${markdownBody}` },
       };
       break;
-    case 'dingtalk':
+    case 'dingtalk': {
       body = {
         msgtype: 'markdown',
         markdown: { title, text: `### ${title}\n${markdownBody}` },
       };
+      if (alert.secret) {
+        const tsMs = String(Date.now());
+        const sign = await hmacSha256Base64(alert.secret, `${tsMs}\n${alert.secret}`);
+        const u = new URL(url);
+        u.searchParams.set('timestamp', tsMs);
+        u.searchParams.set('sign', sign);
+        url = u.toString();
+      }
       break;
+    }
     case 'discord':
       body = {
         embeds: [{ title, description: markdownBody, color: 0x3b82f6 }],
@@ -78,6 +158,7 @@ export async function dispatchAlert(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
   });
 
   if (!resp.ok) {
@@ -118,5 +199,80 @@ export async function checkAndSendLowQuotaAlerts(
         3600,
       ).catch(() => {});
     }
+  }
+}
+
+export async function checkAndSendGhostDropAlerts(
+  db: SqlDriver,
+  poolId: string,
+  deltaQ: number,
+  windowStart: number,
+  windowEnd: number,
+): Promise<void> {
+  const configs = await db.query<AlertConfigRow>(
+    `SELECT * FROM alert_configs WHERE enabled = 1 AND notify_ghost_drop = 1`,
+  );
+  for (const cfg of configs) {
+    await dispatchAlert(
+      db,
+      cfg,
+      `👻 AGY 幽灵掉额告警: ${poolId}`,
+      `**${poolId}** 在窗口 \`${windowStart}..${windowEnd}\` 掉额 **${(deltaQ * 100).toFixed(1)}%**，且宽限期后同期上报增量为 0。请检查是否有未绑定 \`agyfd\` 的设备或 SSH Host。`,
+      `ghost_drop:${cfg.id}:${poolId}:${windowStart}:${windowEnd}`,
+      86_400,
+    ).catch(() => {});
+  }
+}
+
+export async function checkAndSendDailyReport(db: SqlDriver): Promise<void> {
+  const configs = await db.query<AlertConfigRow>(
+    `SELECT * FROM alert_configs WHERE enabled = 1 AND notify_daily_report = 1`,
+  );
+  if (configs.length === 0) return;
+
+  const now = Math.floor(Date.now() / 1000);
+  const utcDay = new Date(now * 1000).toISOString().slice(0, 10);
+  const since24h = now - 86_400;
+
+  const rows = await db.query<{
+    display_name: string;
+    raw_cost: number;
+    weighted_cost: number;
+    turns: number;
+  }>(
+    `SELECT m.display_name,
+            COALESCE(SUM(u.computed_cost_micro_usd), 0) AS raw_cost,
+            COALESCE(SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
+            COALESCE(SUM(u.turn_count), 0) AS turns
+     FROM usage_buckets_15m u
+     JOIN devices d ON d.id = u.device_id
+     JOIN members m ON m.id = d.member_id
+     ${LATEST_PRICING_JOIN_SQL}
+     WHERE u.bucket_15m >= ?
+     GROUP BY m.id, m.display_name
+     ORDER BY weighted_cost DESC`,
+    [since24h],
+  );
+
+  const totalUsd = rows.reduce((acc, r) => acc + r.raw_cost / 1_000_000, 0);
+  const lines =
+    rows.length === 0
+      ? ['过去 24 小时暂无家庭组消耗记录。']
+      : rows.map(
+          (r) =>
+            `- **${r.display_name}**：$${(r.raw_cost / 1_000_000).toFixed(2)}（加权 $${(r.weighted_cost / 1_000_000).toFixed(2)}，${r.turns} 轮）`,
+        );
+
+  const body = `过去 24 小时等效 API 总额：**$${totalUsd.toFixed(2)}**\n\n${lines.join('\n')}`;
+
+  for (const cfg of configs) {
+    await dispatchAlert(
+      db,
+      cfg,
+      `📊 AGY 家庭组每日战报 (${utcDay})`,
+      body,
+      `daily_report:${cfg.id}:${utcDay}`,
+      86_400,
+    ).catch(() => {});
   }
 }

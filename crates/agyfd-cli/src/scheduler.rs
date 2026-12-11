@@ -166,11 +166,21 @@ fn remove_linux_crontab() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
 fn install_macos_launchd(exe: &str) -> Result<()> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("missing home dir"))?;
     let dir = home.join("Library/LaunchAgents");
     fs::create_dir_all(&dir)?;
     let plist = dir.join("lab.touchfish.agyfd.plist");
+    let escaped_exe = xml_escape(exe);
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -179,7 +189,7 @@ fn install_macos_launchd(exe: &str) -> Result<()> {
   <key>Label</key><string>lab.touchfish.agyfd</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{exe}</string>
+    <string>{escaped_exe}</string>
     <string>sync</string>
   </array>
   <key>StartInterval</key><integer>600</integer>

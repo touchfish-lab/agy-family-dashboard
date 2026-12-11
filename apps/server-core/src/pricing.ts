@@ -16,6 +16,19 @@ export interface PricingRule {
   source_note: string | null;
 }
 
+/**
+ * SQL subquery yielding the latest effective pricing rule per model_id (supports versioned pricing_rules).
+ */
+export const LATEST_PRICING_JOIN_SQL = `LEFT JOIN (
+  SELECT pr.model_id, pr.pool_id, pr.pool_weight_multiplier
+  FROM pricing_rules pr
+  INNER JOIN (
+    SELECT model_id, MAX(effective_from) AS max_eff
+    FROM pricing_rules
+    GROUP BY model_id
+  ) latest_pr ON latest_pr.model_id = pr.model_id AND latest_pr.max_eff = pr.effective_from
+) p ON p.model_id = u.model_id`;
+
 export interface TokenCounts {
   input_tokens: number;
   cache_write_tokens: number;

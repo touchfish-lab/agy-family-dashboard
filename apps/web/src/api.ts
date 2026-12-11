@@ -2,15 +2,6 @@ export function getDemoFlag(): boolean {
   return new URLSearchParams(window.location.search).get('demo') === '1';
 }
 
-export function getStoredAdminKey(): string {
-  return localStorage.getItem('agyfd_admin_key') ?? '';
-}
-
-export function setStoredAdminKey(key: string): void {
-  if (key) localStorage.setItem('agyfd_admin_key', key);
-  else localStorage.removeItem('agyfd_admin_key');
-}
-
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {},
@@ -21,10 +12,6 @@ export async function apiFetch<T = unknown>(
   const headers = new Headers(options.headers ?? {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
-  }
-  const adminKey = getStoredAdminKey();
-  if (adminKey && !demo) {
-    headers.set('X-Admin-Key', adminKey);
   }
   const resp = await fetch(url, { ...options, headers, credentials: 'include' });
   if (!resp.ok) {

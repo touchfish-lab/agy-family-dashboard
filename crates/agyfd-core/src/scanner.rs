@@ -225,7 +225,8 @@ fn open_db_safely(db_path: &Path) -> Result<Option<SafeReadConn>> {
     }
 
     // Confirmed no non-empty `-wal`: safe to open with `immutable=1`.
-    let uri = format!("file:{}?mode=ro&immutable=1", db_path.to_string_lossy());
+    let encoded_path = encode_sqlite_uri_path(db_path);
+    let uri = format!("file:{encoded_path}?mode=ro&immutable=1");
     let conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -236,6 +237,21 @@ fn open_db_safely(db_path: &Path) -> Result<Option<SafeReadConn>> {
         conn,
         _temp_guard: None,
     }))
+}
+
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3f"),
+            '#' => out.push_str("%23"),
+            '\\' if cfg!(windows) => out.push('/'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn create_private_tempdir() -> Result<TempDir> {
@@ -282,21 +298,20 @@ pub fn scan_single_db(
             |r| r.get(0),
         )
         .unwrap_or(false);
-    if has_steps {
-        if let Ok(mut stmt) = conn.prepare("SELECT idx, metadata FROM steps") {
-            if let Ok(rows) = stmt.query_map([], |row| {
-                let idx: i64 = row.get(0)?;
-                let meta: Option<Vec<u8>> = row.get(1)?;
-                Ok((idx, meta))
-            }) {
-                for row in rows.flatten() {
-                    step_count += 1;
-                    if let Some(meta) = row.1 {
-                        if let Some(ts) = decode_step_metadata_timestamp(&meta) {
-                            step_timestamps.insert(row.0, ts);
-                        }
-                    }
-                }
+    if has_steps
+        && let Ok(mut stmt) = conn.prepare("SELECT idx, metadata FROM steps")
+        && let Ok(rows) = stmt.query_map([], |row| {
+            let idx: i64 = row.get(0)?;
+            let meta: Option<Vec<u8>> = row.get(1)?;
+            Ok((idx, meta))
+        })
+    {
+        for row in rows.flatten() {
+            step_count += 1;
+            if let Some(meta) = row.1
+                && let Some(ts) = decode_step_metadata_timestamp(&meta)
+            {
+                step_timestamps.insert(row.0, ts);
             }
         }
     }
@@ -307,12 +322,10 @@ pub fn scan_single_db(
         .unwrap_or("unknown")
         .to_string();
 
-    let mut turns = Vec::new();
     let mut parse_errors: u64 = 0;
     let mut zero_token_turns: u64 = 0;
     let mut unknown_models = BTreeSet::new();
     let mut total_tokens: u64 = 0;
-    let mut detected_cascade_id = fallback_cascade_id.clone();
 
     let mut stmt = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")?;
     let rows = stmt.query_map([], |row| {
@@ -321,26 +334,30 @@ pub fn scan_single_db(
         Ok((idx, data))
     })?;
 
+    let mut decoded_rows = Vec::new();
+    let mut detected_cascade_id = fallback_cascade_id.clone();
     for row in rows {
         let Ok((idx, data)) = row else {
             parse_errors += 1;
             continue;
         };
-
-        let decoded = match decode_gen_metadata(&data) {
-            Ok(d) => d,
+        match decode_gen_metadata(&data) {
+            Ok(d) => {
+                if let Some(ref cid) = d.cascade_id {
+                    detected_cascade_id = cid.clone();
+                }
+                decoded_rows.push((idx, d));
+            }
             Err(_) => {
                 parse_errors += 1;
-                continue;
             }
-        };
+        }
+    }
 
+    let mut turns = Vec::new();
+    for (idx, decoded) in decoded_rows {
         if !decoded.has_usage_stats {
             continue;
-        }
-
-        if let Some(ref cid) = decoded.cascade_id {
-            detected_cascade_id = cid.clone();
         }
 
         let (model_id, raw_model_id, is_known_model) = resolve_model_id(&decoded, dynamic_model_map);
@@ -352,7 +369,7 @@ pub fn scan_single_db(
         // 1. Embedded ChatModel timestamp
         // 2. Step timestamp from `last_step_index`
         // 3. Step timestamp from `gen_metadata.field 2` step_indices
-        // 4. Nearest step timestamp <= idx or earliest step timestamp
+        // 4. Exact step timestamp at `idx`, nearest step timestamp <= `idx`, or latest step timestamp
         // Never use file mtime for historical events.
         let timestamp_sec = decoded
             .timestamp_sec
@@ -368,7 +385,14 @@ pub fn scan_single_db(
                     .find_map(|sidx| step_timestamps.get(sidx).copied())
             })
             .or_else(|| step_timestamps.get(&idx).copied())
-            .or_else(|| step_timestamps.values().min().copied());
+            .or_else(|| {
+                step_timestamps
+                    .iter()
+                    .filter(|&(&sidx, _)| sidx <= idx)
+                    .max_by_key(|&(&sidx, _)| sidx)
+                    .map(|(_, &ts)| ts)
+            })
+            .or_else(|| step_timestamps.values().max().copied());
 
         let Some(ts) = timestamp_sec else {
             // Skip records without trustworthy event timestamp rather than corrupting current bucket with file mtime.
@@ -376,12 +400,16 @@ pub fn scan_single_db(
             continue;
         };
 
+        let turn_cascade_id = decoded
+            .cascade_id
+            .as_deref()
+            .unwrap_or(&detected_cascade_id);
         let response_key = decoded
             .response_id
             .clone()
             .or_else(|| decoded.generation_uuid.clone())
             .unwrap_or_else(|| format!("idx-{idx}"));
-        let dedup_key = format!("{detected_cascade_id}:{response_key}");
+        let dedup_key = format!("{turn_cascade_id}:{response_key}");
 
         let turn_total = decoded
             .input_tokens
@@ -395,10 +423,10 @@ pub fn scan_single_db(
             zero_token_turns += 1;
         }
 
-        if let Some(baseline) = baseline_ts_sec {
-            if ts < baseline {
-                continue;
-            }
+        if let Some(baseline) = baseline_ts_sec
+            && ts < baseline
+        {
+            continue;
         }
 
         let context_tier = ContextTier::from_total_context(
@@ -409,7 +437,7 @@ pub fn scan_single_db(
 
         turns.push(ParsedTurn {
             dedup_key,
-            cascade_id: detected_cascade_id.clone(),
+            cascade_id: turn_cascade_id.to_string(),
             timestamp_sec: ts,
             model_id,
             raw_model_id,

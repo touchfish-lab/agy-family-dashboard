@@ -53,12 +53,11 @@ pub fn resolve_account_state(
         return (mode, AccountConfidence::Verified);
     }
 
-    if let Ok(Some(raw)) = ledger.get_kv("last_known_account") {
-        if let Ok(last) = serde_json::from_str::<LastKnownAccount>(&raw) {
-            if now_sec - last.updated_at <= ACCOUNT_TTL_SECONDS {
-                return (last.mode, AccountConfidence::Inherited);
-            }
-        }
+    if let Ok(Some(raw)) = ledger.get_kv("last_known_account")
+        && let Ok(last) = serde_json::from_str::<LastKnownAccount>(&raw)
+        && now_sec - last.updated_at <= ACCOUNT_TTL_SECONDS
+    {
+        return (last.mode, AccountConfidence::Inherited);
     }
 
     let fallback = if unknown_policy == "exempt" {
@@ -132,11 +131,11 @@ fn probe_language_server(family_salt: &str, now_sec: i64) -> Option<ProbeOutcome
             .header("X-Codeium-Csrf-Token", &csrf)
             .body("{}")
             .send();
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                verified_port = Some(port);
-                break;
-            }
+        if let Ok(r) = resp
+            && r.status().is_success()
+        {
+            verified_port = Some(port);
+            break;
         }
     }
 
@@ -154,12 +153,10 @@ fn probe_language_server(family_salt: &str, now_sec: i64) -> Option<ProbeOutcome
         .header("X-Codeium-Csrf-Token", &csrf)
         .body("{}")
         .send()
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<Value>()
     {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>() {
-                out.quotas = parse_quota_groups_value(&json, now_sec, "language_server");
-            }
-        }
+        out.quotas = parse_quota_groups_value(&json, now_sec, "language_server");
     }
 
     // 2. GetUserStatus -> immediately hash email and drop plaintext
@@ -173,16 +170,12 @@ fn probe_language_server(family_salt: &str, now_sec: i64) -> Option<ProbeOutcome
         .header("X-Codeium-Csrf-Token", &csrf)
         .body("{}")
         .send()
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<Value>()
+        && let Some(email) = extract_email_from_status(&json)
+        && !family_salt.is_empty()
     {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<Value>() {
-                if let Some(email) = extract_email_from_status(&json) {
-                    if !family_salt.is_empty() {
-                        out.account_email_hmac = Some(compute_email_hmac(family_salt, &email));
-                    }
-                }
-            }
-        }
+        out.account_email_hmac = Some(compute_email_hmac(family_salt, &email));
     }
 
     Some(out)
@@ -199,12 +192,23 @@ fn extract_email_from_status(v: &Value) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn find_language_server_and_csrf() -> Option<(u32, String)> {
+    use std::os::unix::fs::MetadataExt;
+    let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
     let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
             continue;
         };
+        // Only inspect language_server processes owned by the current user (prevents cross-user probe on shared SSH hosts)
+        if let Some(uid) = current_uid {
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            if meta.uid() != uid {
+                continue;
+            }
+        }
         let cmdline_path = entry.path().join("cmdline");
         let Ok(raw_cmd) = fs::read(&cmdline_path) else {
             continue;
@@ -244,12 +248,11 @@ fn find_language_server_and_csrf() -> Option<(u32, String)> {
         // Source 2: /proc/<pid>/environ ANTIGRAVITY_SERVER_CSRF_TOKEN (Desktop App 2.34+/2.37+)
         if let Ok(env_raw) = fs::read(entry.path().join("environ")) {
             for kv in env_raw.split(|&b| b == 0) {
-                if let Some(val) = kv.strip_prefix(b"ANTIGRAVITY_SERVER_CSRF_TOKEN=") {
-                    if let Ok(tok) = std::str::from_utf8(val) {
-                        if !tok.is_empty() {
-                            return Some((pid, tok.to_string()));
-                        }
-                    }
+                if let Some(val) = kv.strip_prefix(b"ANTIGRAVITY_SERVER_CSRF_TOKEN=")
+                    && let Ok(tok) = std::str::from_utf8(val)
+                    && !tok.is_empty()
+                {
+                    return Some((pid, tok.to_string()));
                 }
             }
         }
@@ -357,11 +360,20 @@ fn find_listening_loopback_ports(pid: u32) -> Vec<u16> {
             if cols[3] != "0A" || !inodes.contains(cols[9]) {
                 continue;
             }
-            if let Some((_, port_hex)) = cols[1].split_once(':') {
-                if let Ok(port) = u16::from_str_radix(port_hex, 16) {
-                    if !ports.contains(&port) {
-                        ports.push(port);
-                    }
+            if let Some((ip_hex, port_hex)) = cols[1].split_once(':') {
+                // Only accept loopback (127.0.0.1 / ::1) or wildcard (0.0.0.0 / ::) listening sockets
+                let is_loopback_or_any = matches!(
+                    ip_hex,
+                    "0100007F"
+                        | "00000000"
+                        | "00000000000000000000000001000000"
+                        | "00000000000000000000000000000000"
+                );
+                if is_loopback_or_any
+                    && let Ok(port) = u16::from_str_radix(port_hex, 16)
+                    && !ports.contains(&port)
+                {
+                    ports.push(port);
                 }
             }
         }
@@ -416,9 +428,20 @@ fn find_listening_loopback_ports(pid: u32) -> Vec<u16> {
 
 /// Runs `agy -p /usage --output-format json` inside a hardened temporary sandbox:
 /// - `AGY_CLI_DISABLE_AUTO_UPDATE=true` (lowercase required)
-/// - Unix: fake `open` / `xdg-open` scripts prepended to PATH + `BROWSER` to prevent OAuth popups
-/// - Timeout enforcement (45s) and clean child teardown
+/// - Unix: fake `open` / `xdg-open` scripts prepended to PATH + `BROWSER` + own process group (`process_group(0)`)
+/// - Drains stdout/stderr on worker threads to prevent OS pipe buffer deadlocks
+/// - Timeout enforcement (45s) and clean process-group teardown
 fn probe_agy_cli(now_sec: i64) -> anyhow::Result<Vec<QuotaSnapshot>> {
+    #[cfg(target_os = "windows")]
+    {
+        // Pre-check local Gemini/Antigravity state on Windows so `agy` won't launch an OAuth browser popup
+        if let Ok(root) = crate::config::ClientConfig::gemini_root()
+            && !root.exists()
+        {
+            anyhow::bail!("no local Antigravity config found; skipping agy cli probe");
+        }
+    }
+
     let td = TempDir::new()?;
     #[cfg(unix)]
     {
@@ -437,6 +460,7 @@ fn probe_agy_cli(now_sec: i64) -> anyhow::Result<Vec<QuotaSnapshot>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
         let bin_dir = td.path().join("nobrowser");
         fs::create_dir_all(&bin_dir)?;
         for stub in ["open", "xdg-open"] {
@@ -448,26 +472,69 @@ fn probe_agy_cli(now_sec: i64) -> anyhow::Result<Vec<QuotaSnapshot>> {
         let new_path = format!("{}:{orig_path}", bin_dir.display());
         cmd.env("PATH", new_path);
         cmd.env("BROWSER", bin_dir.join("xdg-open"));
+        cmd.process_group(0);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn()?;
+    let pid = child.id();
+
+    // Continuously drain stdout/stderr on background threads to avoid OS pipe buffer deadlocks.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let start = Instant::now();
     let timeout = Duration::from_secs(45);
 
     loop {
         match child.try_wait()? {
             Some(status) => {
-                let output = child.wait_with_output()?;
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let _ = stderr_handle.and_then(|h| h.join().ok());
                 if !status.success() {
                     anyhow::bail!("agy exited with status {status}");
                 }
-                let json: Value = serde_json::from_slice(&output.stdout)?;
+                let json: Value = serde_json::from_slice(&stdout)?;
                 return Ok(parse_agy_usage_json(&json, now_sec));
             }
             None => {
                 if start.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        // Terminate entire process group (-pgid) so helper sub-processes cannot orphan
+                        let _ = Command::new("kill")
+                            .args(["-9", &format!("-{pid}")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = pid;
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.map(|h| h.join());
+                    let _ = stderr_handle.map(|h| h.join());
                     anyhow::bail!("agy -p /usage timed out after 45s");
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -615,4 +682,59 @@ pub fn detect_ssh_host_hints(gemini_root: &std::path::Path) -> Vec<String> {
         }
     }
     hosts.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_parse_agy_usage_json_handles_disabled_5h_bucket() {
+        let sample = json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude / GPT",
+                            "buckets": [
+                                {
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "disabled": true,
+                                    "reset_time": "2026-12-12T10:00:00Z"
+                                },
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.0,
+                                    "disabled": false,
+                                    "reset_time": "2026-12-15T00:00:00Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Gemini",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.68,
+                                    "disabled": false
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let snaps = parse_agy_usage_json(&sample, 1_800_000_000);
+        assert_eq!(snaps.len(), 3);
+        let c5 = snaps.iter().find(|s| s.pool_id == "claude_5h").unwrap();
+        assert!(c5.is_disabled);
+        assert_eq!(c5.remaining_fraction, 1.0);
+        assert!(c5.reset_at.is_some());
+
+        let gw = snaps.iter().find(|s| s.pool_id == "gemini_weekly").unwrap();
+        assert!(!gw.is_disabled);
+        assert!((gw.remaining_fraction - 0.68).abs() < 1e-6);
+    }
 }
