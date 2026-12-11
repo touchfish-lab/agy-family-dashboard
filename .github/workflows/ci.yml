@@ -208,11 +208,11 @@ jobs:
             target: aarch64-unknown-linux-musl
             asset: agyfd-linux-aarch64-musl
             bin: agyfd
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: agyfd-macos-arm64
             bin: agyfd
-          - os: macos-15-intel
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: agyfd-macos-x86_64
             bin: agyfd
@@ -230,6 +230,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --bin agyfd --target ${{ matrix.target }}
       - name: Prepare asset & SHA-256 checksum
         shell: bash
@@ -259,6 +262,7 @@ jobs:
       - name: Download all release assets
         uses: actions/download-artifact@v4
         with:
+          pattern: agyfd-*
           path: release-assets
           merge-multiple: true
       - name: Publish GitHub Release
@@ -266,8 +270,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+            gh release create "$TAG" release-assets/* --repo "${{ github.repository }}" --title "$TAG" --generate-notes
           fi

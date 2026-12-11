@@ -5,7 +5,7 @@ import type { Context } from 'hono';
 
 import type { SqlDriver } from './db.js';
 import { emailHmacHex, randomTokenHex, sha256Hex, timingSafeEqualStr, verifyCfAccessJwt } from './crypto.js';
-import { DEFAULT_PRICING_SEEDS, initializeSchema } from './schema.js';
+import { initializeSchema } from './schema.js';
 import {
   computeCostMicroUsd,
   findPricingRule,
@@ -25,7 +25,6 @@ import {
   validateWebhookUrl,
   type AlertConfigRow,
 } from './alerts.js';
-import { buildDemoPayload } from './demo.js';
 
 export interface ServerAppOptions {
   db: SqlDriver;
@@ -243,10 +242,6 @@ export function createApp(opts: ServerAppOptions): Hono {
     }
 
     return null;
-  }
-
-  function isDemoRequest(c: Context): boolean {
-    return c.req.query('demo') === '1';
   }
 
   app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0' }));
@@ -862,25 +857,13 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/auth/me', async (c) => {
-    if (isDemoRequest(c)) return c.json({ authenticated: true, role: 'admin', demo: true });
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ authenticated: false, role: null }, 200);
     return c.json({ authenticated: true, role: auth.role, member_id: auth.member_id });
   });
 
-  // --- 4. Dashboard APIs (6 Views) ---
+  // --- 4. Dashboard APIs ---
   app.get('/api/v1/dashboard/overview', async (c) => {
-    if (isDemoRequest(c)) {
-      const d = buildDemoPayload();
-      return c.json({
-        demo: true,
-        pools: d.pools,
-        members: d.members,
-        ghost_gap_pct: d.ghost_gap_pct,
-        total_cost_usd: d.total_cost_usd,
-        cache_savings_pct: d.cache_savings_pct,
-      });
-    }
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1028,7 +1011,6 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/dashboard/members', async (c) => {
-    if (isDemoRequest(c)) return c.json({ demo: true, members: buildDemoPayload().members });
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1070,10 +1052,6 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/dashboard/analytics', async (c) => {
-    if (isDemoRequest(c)) {
-      const d = buildDemoPayload();
-      return c.json({ demo: true, daily: d.daily, model_rank: d.model_rank, heatmap: d.heatmap });
-    }
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1171,15 +1149,6 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/dashboard/audit', async (c) => {
-    if (isDemoRequest(c)) {
-      const d = buildDemoPayload();
-      return c.json({
-        demo: true,
-        audit_events: d.audit_events,
-        ghost_hints: d.ghost_hints,
-        recommendations: d.recommendations,
-      });
-    }
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1197,28 +1166,6 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/dashboard/pricing', async (c) => {
-    if (isDemoRequest(c)) {
-      const d = buildDemoPayload();
-      return c.json({
-        demo: true,
-        unpriced_models: d.model_rank.filter((m) => m.pricing_status === 'unpriced'),
-        rules: DEFAULT_PRICING_SEEDS.map((s) => ({
-          model_id: s.model_id,
-          effective_from: 0,
-          pool_id: s.pool_id,
-          input_per_m_micro_usd: s.input,
-          cache_write_per_m_micro_usd: s.cache_write,
-          cache_read_per_m_micro_usd: s.cache_read,
-          output_per_m_micro_usd: s.output,
-          input_gt200k_per_m_micro_usd: s.input_gt200k,
-          cache_write_gt200k_per_m_micro_usd: s.cache_write_gt200k,
-          cache_read_gt200k_per_m_micro_usd: s.cache_read_gt200k,
-          output_gt200k_per_m_micro_usd: s.output_gt200k,
-          pool_weight_multiplier: s.pool_weight_multiplier,
-          source_note: s.source_note,
-        })),
-      });
-    }
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1234,18 +1181,6 @@ export function createApp(opts: ServerAppOptions): Hono {
   });
 
   app.get('/api/v1/dashboard/settings', async (c) => {
-    if (isDemoRequest(c)) {
-      return c.json({
-        demo: true,
-        settings: {
-          min_client_version: '0.1.0',
-          guardrail_mode: 'enforce',
-          unknown_account_policy: 'family',
-          poll_interval_minutes: '10',
-        },
-        alerts: [],
-      });
-    }
     const auth = await resolveWebAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
 

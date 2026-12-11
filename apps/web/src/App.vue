@@ -2,22 +2,22 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import type * as echarts from 'echarts';
 import EChartBox from './components/EChartBox.vue';
-import { apiFetch, formatAgo, formatCountdown, formatTokens, getDemoFlag } from './api';
+import { apiFetch, formatAgo, formatCountdown, formatTokens } from './api';
 
-type TabId = 'overview' | 'members' | 'analytics' | 'audit' | 'pricing' | 'settings';
+type TabId = 'overview' | 'members' | 'analytics' | 'audit' | 'pricing' | 'settings' | 'guide';
 
 const lang = ref<'zh' | 'en'>('zh');
 const theme = ref<'light' | 'dark'>(
   window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
 );
-const demo = ref<boolean>(getDemoFlag());
 const activeTab = ref<TabId>('overview');
 const overviewWindow = ref<'5h' | '7d' | '30d'>('7d');
 const analyticsDays = ref<number>(7);
 const adminKeyInput = ref<string>('');
 const authError = ref<string>('');
-const authenticated = ref<boolean>(demo.value);
-const viewerRole = ref<'admin' | 'member' | null>(demo.value ? 'admin' : null);
+const authenticated = ref<boolean>(false);
+const viewerRole = ref<'admin' | 'member' | null>(null);
+const showPublicGuide = ref<boolean>(false);
 
 const overview = ref<any>(null);
 const membersData = ref<any>(null);
@@ -68,9 +68,8 @@ const T = computed(() =>
         audit: '防篡改审计',
         pricing: '价格与扣池倍率',
         settings: '规则与通知',
-        demoBadge: '演示模式',
-        enterDemo: '预览 Demo',
-        exitDemo: '退出 Demo',
+        guide: '使用文档',
+        backToLogin: '返回登录',
         logout: '退出登录',
         loginTitle: '登录 agy-family-dashboard',
         loginDesc: '使用 /afd open 免密短链进入，或输入管理员 AGYFD_ADMIN_KEY（服务端签发 HttpOnly Cookie）。',
@@ -92,9 +91,8 @@ const T = computed(() =>
         audit: 'Audit & Calibration',
         pricing: 'Pricing & Weights',
         settings: 'Settings & Alerts',
-        demoBadge: 'DEMO',
-        enterDemo: 'Try Demo',
-        exitDemo: 'Exit Demo',
+        guide: 'Guide & Docs',
+        backToLogin: 'Back to Sign In',
         logout: 'Sign Out',
         loginTitle: 'Sign in to agy-family-dashboard',
         loginDesc: 'Open via `/afd open` magic link or enter AGYFD_ADMIN_KEY (issues HttpOnly session cookie).',
@@ -121,21 +119,14 @@ watch(
 
 async function checkAuthAndLoad() {
   authError.value = '';
-  if (demo.value) {
-    authenticated.value = true;
-    viewerRole.value = 'admin';
-    await loadCurrentTab();
-    return;
-  }
   try {
     const me = await apiFetch<{ authenticated: boolean; role: 'admin' | 'member' | null }>(
       '/api/v1/auth/me',
-      {},
-      false,
     );
     authenticated.value = me.authenticated;
     viewerRole.value = me.role;
     if (me.authenticated) {
+      showPublicGuide.value = false;
       await loadCurrentTab();
     }
   } catch (e: any) {
@@ -148,11 +139,10 @@ async function loginAdmin() {
   const key = adminKeyInput.value.trim();
   if (!key) return;
   try {
-    await apiFetch(
-      '/api/v1/auth/admin-login',
-      { method: 'POST', body: JSON.stringify({ admin_key: key }) },
-      false,
-    );
+    await apiFetch('/api/v1/auth/admin-login', {
+      method: 'POST',
+      body: JSON.stringify({ admin_key: key }),
+    });
     adminKeyInput.value = '';
     await checkAuthAndLoad();
   } catch {
@@ -174,7 +164,7 @@ function clearData() {
 
 async function logout() {
   try {
-    await apiFetch('/api/v1/auth/logout', { method: 'POST', body: '{}' }, false);
+    await apiFetch('/api/v1/auth/logout', { method: 'POST', body: '{}' });
   } catch {
     // ignore
   }
@@ -186,6 +176,7 @@ async function logout() {
 
 let loadGeneration = 0;
 async function loadCurrentTab() {
+  if (activeTab.value === 'guide') return;
   // Ignore out-of-order responses when tabs/windows change rapidly.
   const generation = ++loadGeneration;
   const isCurrent = () => generation === loadGeneration;
@@ -193,25 +184,17 @@ async function loadCurrentTab() {
     const tab = activeTab.value;
     let data: any;
     if (tab === 'overview') {
-      data = await apiFetch(
-        `/api/v1/dashboard/overview?window=${overviewWindow.value}`,
-        {},
-        demo.value,
-      );
+      data = await apiFetch(`/api/v1/dashboard/overview?window=${overviewWindow.value}`);
     } else if (tab === 'members') {
-      data = await apiFetch('/api/v1/dashboard/members', {}, demo.value);
+      data = await apiFetch('/api/v1/dashboard/members');
     } else if (tab === 'analytics') {
-      data = await apiFetch(
-        `/api/v1/dashboard/analytics?days=${analyticsDays.value}`,
-        {},
-        demo.value,
-      );
+      data = await apiFetch(`/api/v1/dashboard/analytics?days=${analyticsDays.value}`);
     } else if (tab === 'audit') {
-      data = await apiFetch('/api/v1/dashboard/audit', {}, demo.value);
+      data = await apiFetch('/api/v1/dashboard/audit');
     } else if (tab === 'pricing') {
-      data = await apiFetch('/api/v1/dashboard/pricing', {}, demo.value);
+      data = await apiFetch('/api/v1/dashboard/pricing');
     } else {
-      data = await apiFetch('/api/v1/dashboard/settings', {}, demo.value);
+      data = await apiFetch('/api/v1/dashboard/settings');
     }
     if (!isCurrent()) return;
     if (tab === 'overview') overview.value = data;
@@ -229,31 +212,18 @@ watch([activeTab, overviewWindow, analyticsDays], () => {
   if (authenticated.value) loadCurrentTab();
 });
 
-function toggleDemo() {
-  demo.value = !demo.value;
-  clearData();
-  const u = new URL(window.location.href);
-  if (demo.value) u.searchParams.set('demo', '1');
-  else u.searchParams.delete('demo');
-  window.history.replaceState({}, '', u.toString());
-  checkAuthAndLoad();
-}
 
 async function createInvite() {
   if (!inviteName.value || !inviteEmail.value) return;
   try {
-    const res = await apiFetch(
-      '/api/v1/admin/invites',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          display_name: inviteName.value,
-          email: inviteEmail.value,
-          fair_share_pct: Number(inviteShare.value),
-        }),
-      },
-      false,
-    );
+    const res = await apiFetch('/api/v1/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        display_name: inviteName.value,
+        email: inviteEmail.value,
+        fair_share_pct: Number(inviteShare.value),
+      }),
+    });
     createdInvite.value = res;
     notify('已生成 15 分钟一次性入组命令');
     await loadCurrentTab();
@@ -264,7 +234,7 @@ async function createInvite() {
 
 async function createSelfInvite() {
   try {
-    selfInvite.value = await apiFetch('/api/v1/member/device-invite', { method: 'POST', body: '{}' }, false);
+    selfInvite.value = await apiFetch('/api/v1/member/device-invite', { method: 'POST', body: '{}' });
     notify('已生成本人 15 分钟一次性设备/SSH Host 绑定链接');
   } catch (e: any) {
     notify(`生成设备绑定链接失败: ${e.message}`);
@@ -273,7 +243,7 @@ async function createSelfInvite() {
 
 async function revokeDevice(deviceId: string, deviceName: string) {
   try {
-    await apiFetch(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }, false);
+    await apiFetch(`/api/v1/admin/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
     notify(`已吊销设备 ${deviceName}`);
     await loadCurrentTab();
   } catch (e: any) {
@@ -283,11 +253,10 @@ async function revokeDevice(deviceId: string, deviceName: string) {
 
 async function waiveMember(memberId: string, name: string) {
   try {
-    await apiFetch(
-      '/api/v1/admin/guardrail/waive',
-      { method: 'POST', body: JSON.stringify({ member_id: memberId, hours: 6 }) },
-      false,
-    );
+    await apiFetch('/api/v1/admin/guardrail/waive', {
+      method: 'POST',
+      body: JSON.stringify({ member_id: memberId, hours: 6 }),
+    });
     notify(`已为 ${name} 豁免 6 小时红线保护锁`);
   } catch (e: any) {
     notify(`豁免失败: ${e.message}`);
@@ -309,11 +278,10 @@ function selectRuleForEdit(r: any) {
 async function submitPricing() {
   if (!priceForm.value.model_id) return;
   try {
-    const res = await apiFetch<{ recomputed_buckets: number }>(
-      '/api/v1/admin/pricing',
-      { method: 'POST', body: JSON.stringify(priceForm.value) },
-      false,
-    );
+    const res = await apiFetch<{ recomputed_buckets: number }>('/api/v1/admin/pricing', {
+      method: 'POST',
+      body: JSON.stringify(priceForm.value),
+    });
     notify(`已更新定价并重算 ${res.recomputed_buckets} 个历史 15m 桶`);
     await loadCurrentTab();
   } catch (e: any) {
@@ -327,7 +295,7 @@ async function triggerCalibrate() {
       recommendations: any[];
       new_audit_events: number;
       resolved_by_backfill: number;
-    }>('/api/v1/admin/calibrate', { method: 'POST', body: '{}' }, false);
+    }>('/api/v1/admin/calibrate', { method: 'POST', body: '{}' });
     notify(`校准完成：新增审计 ${res.new_audit_events} 条，补传自动销案 ${res.resolved_by_backfill} 条`);
     await loadCurrentTab();
     if (auditData.value && res.recommendations?.length) {
@@ -341,11 +309,10 @@ async function triggerCalibrate() {
 async function saveSettings() {
   if (!settingsData.value?.settings) return;
   try {
-    await apiFetch(
-      '/api/v1/admin/settings',
-      { method: 'PUT', body: JSON.stringify(settingsData.value.settings) },
-      false,
-    );
+    await apiFetch('/api/v1/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settingsData.value.settings),
+    });
     notify('系统规则已保存');
   } catch (e: any) {
     notify(`保存配置失败: ${e.message}`);
@@ -355,7 +322,7 @@ async function saveSettings() {
 async function addAlertChannel() {
   if (!alertForm.value.name || !alertForm.value.webhook_url) return;
   try {
-    await apiFetch('/api/v1/admin/alerts', { method: 'POST', body: JSON.stringify(alertForm.value) }, false);
+    await apiFetch('/api/v1/admin/alerts', { method: 'POST', body: JSON.stringify(alertForm.value) });
     alertForm.value.name = '';
     alertForm.value.webhook_url = '';
     alertForm.value.secret = '';
@@ -371,7 +338,6 @@ async function testAlertChannel(id: string) {
     const res = await apiFetch<{ sent: boolean; reason?: string }>(
       `/api/v1/admin/alerts/${encodeURIComponent(id)}/test`,
       { method: 'POST', body: '{}' },
-      false,
     );
     notify(res.sent ? '测试通知发送成功' : `发送失败: ${res.reason ?? 'unknown'}`);
   } catch (e: any) {
@@ -381,7 +347,7 @@ async function testAlertChannel(id: string) {
 
 async function deleteAlertChannel(id: string) {
   try {
-    await apiFetch(`/api/v1/admin/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }, false);
+    await apiFetch(`/api/v1/admin/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' });
     notify('通知通道已删除');
     await loadCurrentTab();
   } catch (e: any) {
@@ -391,7 +357,7 @@ async function deleteAlertChannel(id: string) {
 
 async function downloadBackup() {
   try {
-    const data = await apiFetch('/api/v1/admin/backup', {}, false);
+    const data = await apiFetch('/api/v1/admin/backup');
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -456,7 +422,6 @@ onMounted(checkAuthAndLoad);
       <div class="brand">
         <span class="brand-dot"></span>
         <span>agy-family-dashboard</span>
-        <span v-if="demo" class="pill warn">{{ T.demoBadge }}</span>
       </div>
 
       <nav class="nav" v-if="authenticated">
@@ -466,15 +431,18 @@ onMounted(checkAuthAndLoad);
         <button :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">{{ T.audit }}</button>
         <button :class="{ active: activeTab === 'pricing' }" @click="activeTab = 'pricing'">{{ T.pricing }}</button>
         <button :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">{{ T.settings }}</button>
+        <button :class="{ active: activeTab === 'guide' }" @click="activeTab = 'guide'">{{ T.guide }}</button>
       </nav>
 
       <div class="actions">
-        <button class="btn" @click="toggleDemo">{{ demo ? T.exitDemo : T.enterDemo }}</button>
+        <button v-if="!authenticated" class="btn" @click="showPublicGuide = !showPublicGuide">
+          {{ showPublicGuide ? T.backToLogin : T.guide }}
+        </button>
         <button class="btn" @click="lang = lang === 'zh' ? 'en' : 'zh'">{{ lang === 'zh' ? 'EN' : '中' }}</button>
         <button class="btn" @click="theme = theme === 'dark' ? 'light' : 'dark'">
           {{ theme === 'dark' ? '☀' : '☾' }}
         </button>
-        <button v-if="authenticated && !demo" class="btn" @click="logout">{{ T.logout }}</button>
+        <button v-if="authenticated" class="btn" @click="logout">{{ T.logout }}</button>
       </div>
     </header>
 
@@ -484,7 +452,7 @@ onMounted(checkAuthAndLoad);
       </div>
 
       <!-- Unauthenticated Gate -->
-      <div v-if="!authenticated" class="card" style="max-width: 460px; margin: 48px auto; width: 100%;">
+      <div v-if="!authenticated && !showPublicGuide" class="card" style="max-width: 460px; margin: 48px auto; width: 100%;">
         <h2 class="card-title">{{ T.loginTitle }}</h2>
         <p class="muted">{{ T.loginDesc }}</p>
         <div class="form-row" style="margin-top: 12px;">
@@ -499,7 +467,7 @@ onMounted(checkAuthAndLoad);
         </div>
         <p v-if="authError" class="muted" style="color: var(--danger); margin-top: 8px;">{{ authError }}</p>
         <div style="margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px;">
-          <button class="btn" @click="toggleDemo">{{ T.enterDemo }} (?demo=1)</button>
+          <button class="btn" @click="showPublicGuide = true">{{ T.guide }}</button>
         </div>
       </div>
 
@@ -593,7 +561,7 @@ onMounted(checkAuthAndLoad);
 
       <!-- 2. Members & Devices -->
       <template v-else-if="activeTab === 'members' && membersData">
-        <section v-if="viewerRole === 'admin' && !demo" class="card">
+        <section v-if="viewerRole === 'admin'" class="card">
           <h3 class="card-title">邀请成员 / 生成一次性设备（含 SSH Host）绑定命令</h3>
           <div class="form-row">
             <input v-model="inviteName" placeholder="成员昵称 (如 Alice)" />
@@ -609,7 +577,7 @@ onMounted(checkAuthAndLoad);
           </div>
         </section>
 
-        <section v-else-if="viewerRole === 'member' && !demo" class="card">
+        <section v-else-if="viewerRole === 'member'" class="card">
           <h3 class="card-title">
             <span>绑定我的其他电脑或 SSH Host</span>
             <button class="btn btn-primary" @click="createSelfInvite">生成 15 分钟一次性绑定 URI</button>
@@ -628,7 +596,7 @@ onMounted(checkAuthAndLoad);
                   份额 {{ m.fair_share_pct }}% · {{ m.status }}
                 </span>
                 <button
-                  v-if="viewerRole === 'admin' && !demo"
+                  v-if="viewerRole === 'admin'"
                   class="btn"
                   @click="waiveMember(m.id, m.display_name)"
                 >
@@ -644,7 +612,7 @@ onMounted(checkAuthAndLoad);
                   <th>账号模式</th>
                   <th>Hooks</th>
                   <th>最近心跳</th>
-                  <th v-if="viewerRole === 'admin' && !demo">操作</th>
+                  <th v-if="viewerRole === 'admin'">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -658,12 +626,12 @@ onMounted(checkAuthAndLoad);
                   </td>
                   <td>{{ d.hooks_active ? '✅' : '—' }}</td>
                   <td class="mono muted">{{ formatAgo(d.last_heartbeat_at) }}</td>
-                  <td v-if="viewerRole === 'admin' && !demo">
+                  <td v-if="viewerRole === 'admin'">
                     <button class="btn" @click="revokeDevice(d.id, d.device_name)">吊销</button>
                   </td>
                 </tr>
                 <tr v-if="!m.devices?.length">
-                  <td :colspan="viewerRole === 'admin' && !demo ? 6 : 5" class="muted">尚未绑定设备</td>
+                  <td :colspan="viewerRole === 'admin' ? 6 : 5" class="muted">尚未绑定设备</td>
                 </tr>
               </tbody>
             </table>
@@ -734,7 +702,7 @@ onMounted(checkAuthAndLoad);
         <section class="card">
           <h3 class="card-title">
             <span>单人跨跳变窗口倍率校准建议</span>
-            <button v-if="viewerRole === 'admin' && !demo" class="btn btn-primary" @click="triggerCalibrate">
+            <button v-if="viewerRole === 'admin'" class="btn btn-primary" @click="triggerCalibrate">
               立即运行校准与补传复核
             </button>
           </h3>
@@ -820,7 +788,7 @@ onMounted(checkAuthAndLoad);
           </div>
         </section>
 
-        <section v-if="viewerRole === 'admin' && !demo" class="card">
+        <section v-if="viewerRole === 'admin'" class="card">
           <h3 class="card-title">新增 / 更新模型价格与扣池倍率（自动重算历史账本）</h3>
           <div class="form-row">
             <input v-model="priceForm.model_id" placeholder="model_id (如 gemini-4-argon)" />
@@ -847,7 +815,7 @@ onMounted(checkAuthAndLoad);
                 <th>标准 Input / Output ($/1M)</th>
                 <th>长上下文 >=200k ($/1M)</th>
                 <th>扣池倍率</th>
-                <th v-if="viewerRole === 'admin' && !demo">操作</th>
+                <th v-if="viewerRole === 'admin'">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -857,7 +825,7 @@ onMounted(checkAuthAndLoad);
                 <td class="mono">${{ (r.input_per_m_micro_usd / 1e6).toFixed(2) }} / ${{ (r.output_per_m_micro_usd / 1e6).toFixed(2) }}</td>
                 <td class="mono">${{ (r.input_gt200k_per_m_micro_usd / 1e6).toFixed(2) }} / ${{ (r.output_gt200k_per_m_micro_usd / 1e6).toFixed(2) }}</td>
                 <td class="mono"><strong>{{ r.pool_weight_multiplier }}x</strong></td>
-                <td v-if="viewerRole === 'admin' && !demo">
+                <td v-if="viewerRole === 'admin'">
                   <button class="btn" @click="selectRuleForEdit(r)">编辑</button>
                 </td>
               </tr>
@@ -871,7 +839,7 @@ onMounted(checkAuthAndLoad);
         <section class="card">
           <h3 class="card-title">
             <span>系统规则与客户端门禁</span>
-            <button v-if="viewerRole === 'admin' && !demo" class="btn" @click="downloadBackup">导出 JSON 备份</button>
+            <button v-if="viewerRole === 'admin'" class="btn" @click="downloadBackup">导出 JSON 备份</button>
           </h3>
           <div class="form-row">
             <label class="muted">最低客户端版本 (HTTP 426):</label>
@@ -886,11 +854,11 @@ onMounted(checkAuthAndLoad);
               <option value="family">默认记入家庭组 (family)</option>
               <option value="exempt">默认免计 (exempt)</option>
             </select>
-            <button v-if="viewerRole === 'admin' && !demo" class="btn btn-primary" @click="saveSettings">保存配置</button>
+            <button v-if="viewerRole === 'admin'" class="btn btn-primary" @click="saveSettings">保存配置</button>
           </div>
         </section>
 
-        <section v-if="viewerRole === 'admin' && !demo" class="card">
+        <section v-if="viewerRole === 'admin'" class="card">
           <h3 class="card-title">群通知 Webhook（飞书 / 企微 / 钉钉 / Telegram / Discord）</h3>
           <div class="form-row" style="margin-bottom: 12px;">
             <select v-model="alertForm.provider">
@@ -925,6 +893,120 @@ onMounted(checkAuthAndLoad);
               </tr>
             </tbody>
           </table>
+        </section>
+      </template>
+      <!-- 7. Built-in Guide & Docs -->
+      <template v-else-if="showPublicGuide || activeTab === 'guide'">
+        <section class="card">
+          <h3 class="card-title">
+            <span>{{ lang === 'zh' ? '工作原理与零隐私承诺' : 'How It Works & Zero-Privacy Guarantee' }}</span>
+            <span class="pill ok">0% API 拦截 · 严格白名单</span>
+          </h3>
+          <p class="muted" style="line-height: 1.7; margin: 0;">
+            <template v-if="lang === 'zh'">
+              <strong>agy-family-dashboard</strong> 通过纯 Rust 单文件客户端 <code>agyfd</code> 旁路只读扫描本机与远端 SSH Host 的
+              <code>~/.gemini/antigravity*/conversations/*.db</code> 元数据，并结合本机 <code>language_server</code> / <code>agy -p /usage</code> 探测官方共享池余量。
+              离开本机的字段<strong>仅限</strong>：15 分钟时间桶、归一化模型 ID、长上下文阶梯（<code>standard</code> / <code>gt200k</code>）、5 类纯数值 Token 计数、匿名会话里程数与池余量——<strong>绝不触碰或上传 Prompt、代码、工作区路径、明文邮箱或 Google OAuth 凭证</strong>。
+              成员随时可运行 <code>agyfd audit</code> 或在对话中输入 <code>/afd audit</code> 查看最近一次实际发出的完整 JSON。
+            </template>
+            <template v-else>
+              <strong>agy-family-dashboard</strong> runs a zero-runtime static Rust binary (<code>agyfd</code>) that reads local and SSH Host Antigravity conversation metadata (<code>~/.gemini/antigravity*/conversations/*.db</code>) in read-only mode and probes official quota pools locally. Only strict allowlisted numeric token counts per 15-minute bucket, normalized model IDs, context tier, and pool remaining fractions leave your machine — zero prompts, code, file paths, raw emails, or OAuth tokens. Run <code>agyfd audit</code> or <code>/afd audit</code> anytime to inspect the exact outbound JSON.
+            </template>
+          </p>
+        </section>
+
+        <section class="grid-2">
+          <div class="card">
+            <h3 class="card-title">{{ lang === 'zh' ? '快速入组步骤（电脑 & SSH Host）' : 'Quick Onboarding (Desktop & SSH Host)' }}</h3>
+            <ol style="margin: 0; padding-left: 20px; line-height: 1.85; font-size: 13px;">
+              <li>
+                <strong>{{ lang === 'zh' ? '获取 15 分钟一次性邀请命令' : 'Get a 15-minute one-time invite' }}</strong>：
+                {{ lang === 'zh' ? '组长在「成员与设备」生成邀请；已入组成员也可在「成员与设备」自助生成本人新设备 / SSH Host 绑定 URI。' : 'Admins generate invites under Members & Devices; existing members can self-generate bind URIs for extra machines or SSH Hosts.' }}
+              </li>
+              <li>
+                <strong>macOS / Linux / SSH Host 一行安装并入组</strong>：
+                <div class="code-block mono" style="margin: 6px 0;">curl -fsSL https://raw.githubusercontent.com/touchfish-lab/agy-family-dashboard/main/scripts/install.sh | sh -s -- --join "agyfd://join?server=...&amp;code=..."</div>
+              </li>
+              <li>
+                <strong>Windows PowerShell 一行安装并入组</strong>：
+                <div class="code-block mono" style="margin: 6px 0;">irm https://raw.githubusercontent.com/touchfish-lab/agy-family-dashboard/main/scripts/install.ps1 | iex; agyfd join "agyfd://join?server=...&amp;code=..."</div>
+              </li>
+              <li>
+                {{ lang === 'zh' ? '入组后自动完成：记录入组时间基线（不灌入旧账）、注入 hooks.json（支持 /afd 与轮次后静默同步）、注册 10 分钟系统定时任务兜底。' : 'Join automatically sets the baseline watermark (no pre-join history uploaded), installs hooks.json, and registers a 10-minute OS scheduler.' }}
+              </li>
+            </ol>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">{{ lang === 'zh' ? '三级预算软护栏（防跑飞君子协议）' : '3-Tier Soft Budget Guardrails' }}</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>{{ lang === 'zh' ? '等级' : 'Tier' }}</th>
+                  <th>{{ lang === 'zh' ? '触发条件（按池独立评估）' : 'Trigger (Per-Pool)' }}</th>
+                  <th>{{ lang === 'zh' ? '行为' : 'Action' }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="pill ok">Tier 0</span></td>
+                  <td>{{ lang === 'zh' ? '正常范围内' : 'Within fair share' }}</td>
+                  <td>{{ lang === 'zh' ? '无感放行' : 'Allow silently' }}</td>
+                </tr>
+                <tr>
+                  <td><span class="pill">Tier 1</span></td>
+                  <td>{{ lang === 'zh' ? '个人占整池消耗 ≥ 公平份额 × 80%' : 'Effective pool usage ≥ 80% of fair share' }}</td>
+                  <td>{{ lang === 'zh' ? '对话前注入单行 0-Token 提醒并放行' : 'Inline 0-token banner, allow' }}</td>
+                </tr>
+                <tr>
+                  <td><span class="pill warn">Tier 2</span></td>
+                  <td>{{ lang === 'zh' ? '超个人份额 且 对应池余量 < 50%' : 'Over fair share & pool < 50%' }}</td>
+                  <td>{{ lang === 'zh' ? '软拦截，输入 /afd confirm-burst 应急放行 1 小时' : 'Soft stop; /afd confirm-burst grants 1h burst' }}</td>
+                </tr>
+                <tr>
+                  <td><span class="pill danger">Tier 3</span></td>
+                  <td>{{ lang === 'zh' ? '超个人硬上限 且 对应池余量 < 15%' : 'Over hard cap & pool < 15%' }}</td>
+                  <td>{{ lang === 'zh' ? '暂停该成员重型模型（轻量模型可用，组长可豁免 6h）' : 'Pause heavy models for that member (light models allowed; admin can waive 6h)' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="grid-2">
+          <div class="card">
+            <h3 class="card-title">{{ lang === 'zh' ? '聊天框 0-Token 指令（/afd）' : 'Chat Slash Commands (0-Token /afd)' }}</h3>
+            <table>
+              <thead>
+                <tr><th>{{ lang === 'zh' ? '指令' : 'Command' }}</th><th>{{ lang === 'zh' ? '说明' : 'Description' }}</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono">/afd</td><td>{{ lang === 'zh' ? '查看本机近 5 小时用量与当前共享池余量' : 'Show local 5h usage & pool status' }}</td></tr>
+                <tr><td class="mono">/afd 7d / 30d</td><td>{{ lang === 'zh' ? '查看本机近 7 天或 30 天分模型统计' : 'Show local 7d or 30d breakdown' }}</td></tr>
+                <tr><td class="mono">/afd devices</td><td>{{ lang === 'zh' ? '查看本机绑定信息与远端 SSH Host 提示' : 'Show device binding & SSH Host reminder' }}</td></tr>
+                <tr><td class="mono">/afd audit</td><td>{{ lang === 'zh' ? '打印最近一次实际发出的完整出境 JSON' : 'Print last outbound JSON payload' }}</td></tr>
+                <tr><td class="mono">/afd sync</td><td>{{ lang === 'zh' ? '立即触发后台异步扫描与上报' : 'Trigger immediate background sync' }}</td></tr>
+                <tr><td class="mono">/afd confirm-burst</td><td>{{ lang === 'zh' ? '临时放行 Tier 2 软锁（有效期 1 小时）' : 'Acknowledge Tier 2 burst for 1 hour' }}</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">{{ lang === 'zh' ? '终端 CLI 常用命令（agyfd）' : 'Terminal CLI Reference (agyfd)' }}</h3>
+            <table>
+              <thead>
+                <tr><th>{{ lang === 'zh' ? '命令' : 'Command' }}</th><th>{{ lang === 'zh' ? '说明' : 'Description' }}</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono">agyfd status</td><td>{{ lang === 'zh' ? '查看绑定设备、Hooks、待同步桶与护栏状态' : 'Show binding, hooks, dirty buckets, guardrail' }}</td></tr>
+                <tr><td class="mono">agyfd sync</td><td>{{ lang === 'zh' ? '手动扫描本地会话库、探测配额并立即同步' : 'Scan local DBs, probe quotas, sync now' }}</td></tr>
+                <tr><td class="mono">agyfd sync --dry-run</td><td>{{ lang === 'zh' ? '仅打印即将发送的 JSON，不上传不改队列' : 'Preview outbound payload without sending' }}</td></tr>
+                <tr><td class="mono">agyfd open</td><td>{{ lang === 'zh' ? '生成 5 分钟单次免密跳转链接并打开看板' : 'Open dashboard via 5-min magic link' }}</td></tr>
+                <tr><td class="mono">agyfd audit</td><td>{{ lang === 'zh' ? '在终端输出最近一次上传的完整 JSON' : 'Print last transmitted JSON payload' }}</td></tr>
+                <tr><td class="mono">agyfd uninstall</td><td>{{ lang === 'zh' ? '干净卸载 Hooks、定时任务与本机状态目录' : 'Cleanly remove hooks, scheduler, and state' }}</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
       </template>
     </main>
