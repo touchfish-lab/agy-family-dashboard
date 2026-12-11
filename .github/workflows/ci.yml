@@ -37,6 +37,25 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm build
       - run: pnpm test
+      - name: Package slim runtime bundle (~750KB) for fast VPS deploy
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p /tmp/runtime-bundle/apps/server-core /tmp/runtime-bundle/apps/server-node /tmp/runtime-bundle/apps/web /tmp/runtime-bundle/node_modules/@agyfd /tmp/runtime-bundle/node_modules/@hono
+          cp -r apps/server-core/dist apps/server-core/package.json /tmp/runtime-bundle/apps/server-core/
+          cp -r apps/server-node/dist apps/server-node/package.json /tmp/runtime-bundle/apps/server-node/
+          cp -r apps/web/dist /tmp/runtime-bundle/apps/web/
+          cp -rL apps/server-core/node_modules/hono /tmp/runtime-bundle/node_modules/hono
+          cp -rL apps/server-node/node_modules/@hono/node-server /tmp/runtime-bundle/node_modules/@hono/node-server
+          ln -s ../../apps/server-core /tmp/runtime-bundle/node_modules/@agyfd/server-core
+          tar -czf agyfd-runtime.tar.gz -C /tmp/runtime-bundle .
+          ls -lh agyfd-runtime.tar.gz
+      - name: Upload slim runtime bundle artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyfd-runtime-bundle
+          path: agyfd-runtime.tar.gz
+          retention-days: 1
 
   docker-image:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -78,21 +97,20 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [docker-image]
+    needs: [rust-test, server-and-web]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      packages: read
+    timeout-minutes: 5
     steps:
-      - name: Stream image and deploy container to VPS via SSH
+      - name: Download prebuilt slim runtime bundle (~750KB)
+        uses: actions/download-artifact@v4
+        with:
+          name: agyfd-runtime-bundle
+      - name: Deploy prebuilt bundle into Docker on VPS via SSH
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IMAGE_REPO: ghcr.io/${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
@@ -100,24 +118,19 @@ jobs:
             exit 0
           fi
 
-          IMAGE="$(echo "${IMAGE_REPO}:latest" | tr '[:upper:]' '[:lower:]')"
           PORT="${DEPLOY_PORT:-22}"
           USER="${DEPLOY_USER:-ubuntu}"
 
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          SSH_OPTS="-i ~/.ssh/deploy_key -p $PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15"
+          SSH_OPTS="-i ~/.ssh/deploy_key -p $PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15"
 
-          # Pull on GitHub runner (fast, adjacent to GHCR) and stream compressed tarball directly to VPS
-          # so China VPS deployments never stall on pkg-containers.githubusercontent.com.
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
-          docker pull --platform linux/amd64 "$IMAGE"
+          # Upload ~750KB prebuilt JS+SPA bundle (zero compilation/vite build on 2C2G VPS!)
+          scp -i ~/.ssh/deploy_key -P "$PORT" -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+            agyfd-runtime.tar.gz "${USER}@${DEPLOY_HOST}:/opt/agy-family-dashboard/agyfd-runtime.tar.gz"
 
-          echo "Streaming $IMAGE to ${USER}@${DEPLOY_HOST} ..."
-          docker save "$IMAGE" | gzip -1 | ssh $SSH_OPTS "${USER}@${DEPLOY_HOST}" "gunzip | docker load"
-
-          ssh $SSH_OPTS "${USER}@${DEPLOY_HOST}" "IMAGE='${IMAGE}' bash -s" <<'EOF'
+          ssh $SSH_OPTS "${USER}@${DEPLOY_HOST}" "bash -s" <<'EOF'
           set -euo pipefail
 
           APP_DIR="/opt/agy-family-dashboard"
@@ -126,6 +139,29 @@ jobs:
             exit 1
           fi
           mkdir -p "$APP_DIR/data"
+
+          BUILD_CTX="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_CTX"' EXIT
+          mkdir -p "$BUILD_CTX/app"
+          tar -xzf "$APP_DIR/agyfd-runtime.tar.gz" -C "$BUILD_CTX/app"
+          rm -f "$APP_DIR/agyfd-runtime.tar.gz"
+
+          cat <<'DOCKEREOF' > "$BUILD_CTX/Dockerfile"
+          FROM node:22-alpine
+          WORKDIR /app
+          ENV NODE_ENV=production
+          ENV HOST=0.0.0.0
+          ENV PORT=8787
+          ENV AGYFD_DB_PATH=/data/agyfd.db
+          ENV AGYFD_WEB_DIR=/app/apps/web/dist
+          RUN mkdir -p /data && chown node:node /data
+          COPY app /app
+          USER node
+          EXPOSE 8787
+          CMD ["node", "apps/server-node/dist/index.js"]
+          DOCKEREOF
+
+          docker build -t agy-family-dashboard:latest "$BUILD_CTX"
 
           docker rm -f agy-family-dashboard >/dev/null 2>&1 || true
           docker run -d \
@@ -139,7 +175,7 @@ jobs:
             -e PORT=8787 \
             -e AGYFD_DB_PATH=/data/agyfd.db \
             -v "$APP_DIR/data:/data" \
-            "$IMAGE"
+            agy-family-dashboard:latest
 
           for i in $(seq 1 15); do
             if curl -fsS http://127.0.0.1:8787/api/health >/dev/null; then

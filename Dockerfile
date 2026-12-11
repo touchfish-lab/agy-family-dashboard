@@ -14,7 +14,8 @@ COPY apps/server-node apps/server-node
 COPY apps/web apps/web
 RUN pnpm --filter @agyfd/server-core build \
  && pnpm --filter @agyfd/server-node build \
- && pnpm --filter @agyfd/web build
+ && pnpm --filter @agyfd/web build \
+ && pnpm prune --prod
 
 FROM node:22-alpine AS runner
 WORKDIR /app
