@@ -132,12 +132,18 @@ fn install_linux_crontab(exe: &str) -> Result<()> {
         .filter(|l| !l.contains("# agyfd-managed"))
         .map(str::to_string)
         .collect();
-    if lines.len() != existing.lines().filter(|l| !l.is_empty()).count() {
+    if lines.len()
+        != existing
+            .lines()
+            .filter(|l| !l.is_empty() && !l.contains("# agyfd-managed"))
+            .count()
+    {
         anyhow::bail!("refusing to rewrite a crontab containing managed-looking entries");
     }
+    // `%` is a newline marker in crontab commands; escape it in the executable path.
     lines.push(format!(
-        "*/10 * * * * \"{}\" sync >/dev/null 2>&1 # agyfd-managed",
-        sh_quote(exe)
+        "*/10 * * * * {} sync >/dev/null 2>&1 # agyfd-managed",
+        sh_quote(exe).replace('%', "\\%")
     ));
 
     let content = format!("{}\n", lines.join("\n"));

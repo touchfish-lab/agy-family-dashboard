@@ -102,8 +102,11 @@ function rateLimited(key: string, limit: number): boolean {
   return entry.count > limit;
 }
 
-function clientIp(c: Context): string {
-  return c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown';
+// Never key a security limiter on client-supplied forwarding headers: they are spoofable
+// outside a trusted Cloudflare Access deployment. A single shared bucket still caps global
+// brute force (and the Worker isolate / Node process has no reliable unspoofable client IP).
+function clientIp(): string {
+  return 'shared';
 }
 
 export function createApp(opts: ServerAppOptions): Hono {
@@ -148,9 +151,47 @@ export function createApp(opts: ServerAppOptions): Hono {
     if (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'PATCH') {
       const len = Number(c.req.header('Content-Length') ?? 0);
       if (len > MAX_REQUEST_BYTES) return c.json({ error: 'request body too large' }, 413);
-      // Unauthenticated credential endpoints get a strict per-IP limit against brute force.
+      // Content-Length can be absent (chunked transfer) or forged. Read the raw stream with a
+      // hard byte cap so c.req.json() can never buffer an unbounded body.
+      if (c.req.header('Transfer-Encoding')?.toLowerCase().includes('chunked') || !len) {
+        const raw = c.req.raw.body;
+        if (raw) {
+          const reader = raw.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > MAX_REQUEST_BYTES) {
+                await reader.cancel();
+                return c.json({ error: 'request body too large' }, 413);
+              }
+              chunks.push(value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          const merged = new Uint8Array(total);
+          let offset = 0;
+          for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          // Replace the consumed stream so downstream c.req.json() sees the same body.
+          Object.defineProperty(c.req.raw, 'bodyUsed', { value: false, configurable: true });
+          c.req.raw = new Request(c.req.raw.url, {
+            method: c.req.raw.method,
+            headers: c.req.raw.headers,
+            body: merged,
+            duplex: 'half',
+          } as RequestInit) as typeof c.req.raw;
+        }
+      }
+      // Unauthenticated credential endpoints get a strict limit against brute force.
       if (c.req.path === '/api/v1/join' || c.req.path === '/api/v1/auth/admin-login') {
-        if (rateLimited(`${c.req.path}:${clientIp(c)}`, 10)) {
+        if (rateLimited(`${c.req.path}:${clientIp()}`, 30)) {
           return c.json({ error: 'too many requests' }, 429);
         }
       }
@@ -332,7 +373,7 @@ export function createApp(opts: ServerAppOptions): Hono {
       `SELECT value FROM system_settings WHERE key = 'unknown_account_policy'`,
     );
     const hmacRows = await db.query<{ email_hmac: string }>(
-      `SELECT email_hmac FROM members WHERE status = 'active'`,
+      `SELECT email_hmac FROM members WHERE status != 'revoked'`,
     );
 
     return c.json({
@@ -729,7 +770,7 @@ export function createApp(opts: ServerAppOptions): Hono {
       `SELECT value FROM system_settings WHERE key = 'unknown_account_policy'`,
     );
     const hmacRows = await db.query<{ email_hmac: string }>(
-      `SELECT email_hmac FROM members WHERE status = 'active'`,
+      `SELECT email_hmac FROM members WHERE status != 'revoked'`,
     );
 
     return c.json({
@@ -950,8 +991,8 @@ export function createApp(opts: ServerAppOptions): Hono {
       input_tokens: number;
     }>(
       `SELECT d.member_id,
-              COALESCE(SUM(u.computed_cost_micro_usd), 0) AS raw_cost,
-              COALESCE(SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
+              COALESCE(SUM(CAST(u.computed_cost_micro_usd AS REAL)), 0) AS raw_cost,
+              COALESCE(SUM(CAST(u.computed_cost_micro_usd AS REAL) * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
               COALESCE(SUM(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.thinking_tokens + u.output_tokens), 0) AS total_tokens,
               COALESCE(SUM(u.turn_count), 0) AS turn_count,
               COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens,

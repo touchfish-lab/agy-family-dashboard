@@ -334,7 +334,13 @@ impl LocalLedger {
                 .conn
                 .prepare("SELECT session_hmac FROM session_odometers WHERE active_on_disk = 1")?;
             let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.flatten().collect()
+            {
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                out
+            }
         };
 
         let tx = self.conn.transaction()?;
@@ -390,7 +396,13 @@ impl LocalLedger {
             })
         })?;
 
-        Ok(rows.flatten().collect())
+        let mut out = Vec::new();
+        // Never swallow row-decode / SQLite integer overflow errors: silently dropping a
+        // dirty bucket would make the client clear nothing and stall billing forever.
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Clears acknowledged dirty buckets after server confirmation.
@@ -426,7 +438,13 @@ impl LocalLedger {
                 last_seen_at: r.get(4)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        let mut out = Vec::new();
+        // Never swallow row-decode / SQLite integer overflow errors: silently dropping a
+        // dirty bucket would make the client clear nothing and stall billing forever.
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn enqueue_payload(&self, payload: &SyncPayload, now_sec: i64) -> Result<i64> {
@@ -458,7 +476,13 @@ impl LocalLedger {
         let rows = stmt.query_map([now_sec], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32))
         })?;
-        Ok(rows.flatten().collect())
+        let mut out = Vec::new();
+        // Never swallow row-decode / SQLite integer overflow errors: silently dropping a
+        // dirty bucket would make the client clear nothing and stall billing forever.
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn delete_queued_payload(&self, id: i64) -> Result<()> {
@@ -510,6 +534,12 @@ impl LocalLedger {
                 r.get::<_, i64>(2)? as u64,
             ))
         })?;
-        Ok(rows.flatten().collect())
+        let mut out = Vec::new();
+        // Never swallow row-decode / SQLite integer overflow errors: silently dropping a
+        // dirty bucket would make the client clear nothing and stall billing forever.
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }

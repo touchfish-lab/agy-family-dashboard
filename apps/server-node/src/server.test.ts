@@ -101,8 +101,20 @@ describe('agy-family-dashboard server end-to-end flow', () => {
       }),
     });
     assert.equal(syncRes.status, 200);
-    const synced = (await syncRes.json()) as { accepted_buckets: number; guardrail: { tier: number } };
+    const synced = (await syncRes.json()) as {
+      accepted_buckets: number;
+      acknowledged_buckets: Array<{ bucket_15m: number; model_id: string; context_tier: string }>;
+      guardrail: { tier: number };
+    };
     assert.equal(synced.accepted_buckets, 2);
+    assert.equal(synced.acknowledged_buckets.length, 2);
+    assert.deepEqual(
+      [...synced.acknowledged_buckets].sort((a, b) => a.context_tier.localeCompare(b.context_tier)),
+      [
+        { bucket_15m: nowBucket, model_id: 'gemini-4-neon', context_tier: 'gt200k' },
+        { bucket_15m: nowBucket, model_id: 'MODEL_PLACEHOLDER_M999', context_tier: 'standard' },
+      ],
+    );
 
     // 4. Verify unpriced model appears on pricing dashboard, then price & recompute it
     const pricingBefore = await app.request('/api/v1/dashboard/pricing', {

@@ -99,7 +99,7 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
   for (const ev of openGhosts) {
     const poolFamily = ev.pool_id.startsWith('claude') ? 'claude' : 'gemini';
     const row = await db.queryOne<{ total_cost: number }>(
-      `SELECT COALESCE(SUM(u.computed_cost_micro_usd), 0) AS total_cost
+      `SELECT COALESCE(SUM(CAST(u.computed_cost_micro_usd AS REAL)), 0) AS total_cost
        FROM usage_buckets_15m u
        ${LATEST_PRICING_JOIN_SQL}
        WHERE u.bucket_15m >= ? AND u.bucket_15m <= ?
@@ -185,7 +185,7 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
         weight: number;
       }>(
         `SELECT d.member_id, u.model_id,
-                SUM(u.computed_cost_micro_usd) AS cost_micro_usd,
+                SUM(CAST(u.computed_cost_micro_usd AS REAL)) AS cost_micro_usd,
                 COALESCE(p.pool_weight_multiplier, 1.0) AS weight
          FROM usage_buckets_15m u
          JOIN devices d ON d.id = u.device_id
@@ -427,10 +427,16 @@ export async function evaluateMemberGuardrail(
   const fairShare = member?.fair_share_pct ?? 16.67;
   const hardCap = member?.hard_cap_pct ?? 30.0;
 
-  // Check active admin waiver
+  // A burst_confirm is a 1h Tier 2 emergency override; ONLY an admin_waiver may lift Tier 3.
   const waiver = await db.queryOne<{ id: number }>(
     `SELECT id FROM guardrail_overrides
-     WHERE member_id = ? AND override_type IN ('admin_waiver', 'burst_confirm') AND expires_at > ?
+     WHERE member_id = ? AND override_type = 'admin_waiver' AND expires_at > ?
+     LIMIT 1`,
+    [memberId, now],
+  );
+  const burstConfirm = await db.queryOne<{ id: number }>(
+    `SELECT id FROM guardrail_overrides
+     WHERE member_id = ? AND override_type = 'burst_confirm' AND expires_at > ?
      LIMIT 1`,
     [memberId, now],
   );
@@ -475,7 +481,7 @@ export async function evaluateMemberGuardrail(
   const totals = await db.query<{ member_id: string; pool_family: string; weighted_cost: number }>(
     `SELECT d.member_id,
             COALESCE(p.pool_id, 'gemini') AS pool_family,
-            SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)) AS weighted_cost
+            SUM(CAST(u.computed_cost_micro_usd AS REAL) * COALESCE(p.pool_weight_multiplier, 1.0)) AS weighted_cost
      FROM usage_buckets_15m u
      JOIN devices d ON d.id = u.device_id
      ${LATEST_PRICING_JOIN_SQL}
@@ -538,6 +544,12 @@ export async function evaluateMemberGuardrail(
       if (effectivePoolUsagePct >= hardCap && familyPoolRemPct < 15) {
         tier = 3;
         msg = `已达红线保护 (Tier 3 · ${family})：个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}% (硬上限 ${hardCap}%) 且共享池余量仅剩 ${familyPoolRemPct.toFixed(1)}%。`;
+      } else if (burstConfirm) {
+        // Confirmed burst: downgrade Tier 2 to Tier 1 (still show a warning), never lift Tier 3.
+        if (tier === 0 && effectivePoolUsagePct >= fairShare * 0.8) {
+          tier = 1;
+          msg = `> **agyfd 突发确认中 (${family})**：1 小时内临时放行，请留意共享池余量 ${familyPoolRemPct.toFixed(1)}%。`;
+        }
       } else if (effectivePoolUsagePct >= fairShare && familyPoolRemPct < 50) {
         tier = 2;
         msg = `已触发超额确认锁 (Tier 2 · ${family})：个人占整池消耗 ${effectivePoolUsagePct.toFixed(1)}% (公平份额 ${fairShare}%) 且共享池余量 ${familyPoolRemPct.toFixed(1)}%，输入 /afd confirm-burst 可应急放行 1 小时。`;

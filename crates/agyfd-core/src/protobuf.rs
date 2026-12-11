@@ -178,8 +178,11 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
                 decode_usage_stats(usage_bytes, out)?;
             }
             (9, WireValue::Bytes(timing_bytes)) => {
-                // Optional embedded timestamp: field 4 (varint seconds or sub-message field 1)
-                if let Ok(tf) = decode_wire_fields(timing_bytes) {
+                // Optional embedded timestamp. It may be a google.protobuf.Timestamp
+                // (field 1 = seconds) OR a wrapper with field 4 (varint / sub-message).
+                if let Some(sec) = decode_timestamp_seconds(timing_bytes) {
+                    out.timestamp_sec = Some(sec);
+                } else if let Ok(tf) = decode_wire_fields(timing_bytes) {
                     for t in tf {
                         match (t.number, t.value) {
                             (4, WireValue::Varint(sec)) if is_plausible_unix_sec(sec) => {
@@ -228,7 +231,7 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
 
 fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), ProtoError> {
     let fields = decode_wire_fields(buf)?;
-    out.has_usage_stats = true;
+    let mut recognized = false;
 
     let mut total_output_fallback: u64 = 0;
     let mut has_thinking = false;
@@ -252,10 +255,10 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                     }
                 }
             }
-            (2, WireValue::Varint(v)) => out.input_tokens = v.min(MAX_TOKEN_VARINT),
-            (3, WireValue::Varint(v)) => total_output_fallback = v.min(MAX_TOKEN_VARINT),
-            (4, WireValue::Varint(v)) => out.cache_write_tokens = v.min(MAX_TOKEN_VARINT),
-            (5, WireValue::Varint(v)) => out.cache_read_tokens = v.min(MAX_TOKEN_VARINT),
+            (2, WireValue::Varint(v)) => { recognized = true; out.input_tokens = v.min(MAX_TOKEN_VARINT); },
+            (3, WireValue::Varint(v)) => { recognized = true; total_output_fallback = v.min(MAX_TOKEN_VARINT); },
+            (4, WireValue::Varint(v)) => { recognized = true; out.cache_write_tokens = v.min(MAX_TOKEN_VARINT); },
+            (5, WireValue::Varint(v)) => { recognized = true; out.cache_read_tokens = v.min(MAX_TOKEN_VARINT); },
             (7, WireValue::Bytes(b)) => {
                 if let Ok(s) = std::str::from_utf8(b)
                     && !s.is_empty()
@@ -265,10 +268,12 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                 }
             }
             (9, WireValue::Varint(v)) => {
+                recognized = true;
                 out.thinking_tokens = v.min(MAX_TOKEN_VARINT);
                 has_thinking = true;
             }
             (10, WireValue::Varint(v)) => {
+                recognized = true;
                 out.output_tokens = v.min(MAX_TOKEN_VARINT);
                 has_response_output = true;
             }
@@ -284,6 +289,7 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
         }
     }
 
+    out.has_usage_stats = recognized;
     if !has_thinking && !has_response_output && total_output_fallback > 0 {
         out.output_tokens = total_output_fallback;
     } else if has_thinking && !has_response_output && total_output_fallback > out.thinking_tokens {

@@ -268,8 +268,8 @@ export async function checkAndSendDailyReport(db: SqlDriver): Promise<void> {
     turns: number;
   }>(
     `SELECT m.display_name,
-            COALESCE(SUM(u.computed_cost_micro_usd), 0) AS raw_cost,
-            COALESCE(SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
+            COALESCE(SUM(CAST(u.computed_cost_micro_usd AS REAL)), 0) AS raw_cost,
+            COALESCE(SUM(CAST(u.computed_cost_micro_usd AS REAL) * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
             COALESCE(SUM(u.turn_count), 0) AS turns
      FROM usage_buckets_15m u
      JOIN devices d ON d.id = u.device_id

@@ -40,6 +40,11 @@ const priceForm = ref({
   cache_write_per_m_usd: 2.5,
   cache_read_per_m_usd: 0.2,
   output_per_m_usd: 12.0,
+  input_gt200k_per_m_usd: 0,
+  cache_write_gt200k_per_m_usd: 0,
+  cache_read_gt200k_per_m_usd: 0,
+  output_gt200k_per_m_usd: 0,
+  effective_from: 0,
   pool_weight_multiplier: 1.0,
 });
 
@@ -271,16 +276,30 @@ function selectRuleForEdit(r: any) {
     cache_write_per_m_usd: Number((r.cache_write_per_m_micro_usd / 1e6).toFixed(4)),
     cache_read_per_m_usd: Number((r.cache_read_per_m_micro_usd / 1e6).toFixed(4)),
     output_per_m_usd: Number((r.output_per_m_micro_usd / 1e6).toFixed(4)),
+    input_gt200k_per_m_usd: Number((r.input_gt200k_per_m_micro_usd / 1e6).toFixed(4)),
+    cache_write_gt200k_per_m_usd: Number((r.cache_write_gt200k_per_m_micro_usd / 1e6).toFixed(4)),
+    cache_read_gt200k_per_m_usd: Number((r.cache_read_gt200k_per_m_micro_usd / 1e6).toFixed(4)),
+    output_gt200k_per_m_usd: Number((r.output_gt200k_per_m_micro_usd / 1e6).toFixed(4)),
+    effective_from: r.effective_from ?? 0,
     pool_weight_multiplier: r.pool_weight_multiplier,
   };
 }
 
 async function submitPricing() {
   if (!priceForm.value.model_id) return;
+  const body = { ...priceForm.value };
+  // A brand-new rule should let the server derive gt200k rates from the standard rates;
+  // editing an existing rule must never silently reset its version or gt200k values.
+  if (body.input_gt200k_per_m_usd === 0 && body.output_gt200k_per_m_usd === 0) {
+    delete (body as any).input_gt200k_per_m_usd;
+    delete (body as any).cache_write_gt200k_per_m_usd;
+    delete (body as any).cache_read_gt200k_per_m_usd;
+    delete (body as any).output_gt200k_per_m_usd;
+  }
   try {
     const res = await apiFetch<{ recomputed_buckets: number }>('/api/v1/admin/pricing', {
       method: 'POST',
-      body: JSON.stringify(priceForm.value),
+      body: JSON.stringify(body),
     });
     notify(`已更新定价并重算 ${res.recomputed_buckets} 个历史 15m 桶`);
     await loadCurrentTab();

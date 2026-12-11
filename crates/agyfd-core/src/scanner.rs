@@ -364,6 +364,9 @@ pub fn scan_single_db(
     let mut turns = Vec::new();
     for (idx, decoded) in decoded_rows {
         if !decoded.has_usage_stats {
+            // Protocol drift: a generation row without any recognized usage field must be
+            // reported so the server's parser.drift alarm fires instead of silently dropping.
+            parse_errors += 1;
             continue;
         }
 
