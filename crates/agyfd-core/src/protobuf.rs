@@ -48,15 +48,23 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ProtoError> {
     }
 }
 
+const MAX_WIRE_FIELDS: usize = 4096;
+const MAX_TOKEN_VARINT: u64 = 9_000_000_000_000_000; // < i64::MAX, safe for SQLite SUM
+
 pub fn decode_wire_fields(buf: &[u8]) -> Result<Vec<WireField<'_>>, ProtoError> {
     let mut pos = 0;
     let mut fields = Vec::new();
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
-        let field_num = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u8;
-        if field_num == 0 {
+        let field_num_raw = tag >> 3;
+        // Protobuf field numbers are limited to 2^29-1; a u32 cast would silently wrap.
+        if field_num_raw == 0 || field_num_raw > 0x1fff_ffff {
             return Err(ProtoError::InvalidFieldNumber);
+        }
+        let field_num = field_num_raw as u32;
+        let wire_type = (tag & 0x07) as u8;
+        if fields.len() >= MAX_WIRE_FIELDS {
+            return Err(ProtoError::InvalidWireType(255));
         }
         let value = match wire_type {
             0 => WireValue::Varint(read_varint(buf, &mut pos)?),
@@ -190,8 +198,9 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
             (19, WireValue::Bytes(model_bytes)) => {
                 if let Ok(s) = std::str::from_utf8(model_bytes) {
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.contains('\n') {
-                        out.explicit_model = Some(trimmed.to_string());
+                    let safe = crate::privacy::sanitize_outbound_id(trimmed, 128);
+                    if !safe.is_empty() {
+                        out.explicit_model = Some(safe);
                     }
                 }
             }
@@ -234,18 +243,19 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                 }
             }
             (1, WireValue::Bytes(b)) => {
-                if out.explicit_model.is_none()
-                    && let Ok(s) = std::str::from_utf8(b)
-                    && !s.is_empty()
-                    && s.len() <= 128
-                {
-                    out.explicit_model = Some(s.to_string());
+                if out.explicit_model.is_none() {
+                    let safe = std::str::from_utf8(b)
+                        .map(|s| crate::privacy::sanitize_outbound_id(s, 128))
+                        .unwrap_or_default();
+                    if !safe.is_empty() {
+                        out.explicit_model = Some(safe);
+                    }
                 }
             }
-            (2, WireValue::Varint(v)) => out.input_tokens = v,
-            (3, WireValue::Varint(v)) => total_output_fallback = v,
-            (4, WireValue::Varint(v)) => out.cache_write_tokens = v,
-            (5, WireValue::Varint(v)) => out.cache_read_tokens = v,
+            (2, WireValue::Varint(v)) => out.input_tokens = v.min(MAX_TOKEN_VARINT),
+            (3, WireValue::Varint(v)) => total_output_fallback = v.min(MAX_TOKEN_VARINT),
+            (4, WireValue::Varint(v)) => out.cache_write_tokens = v.min(MAX_TOKEN_VARINT),
+            (5, WireValue::Varint(v)) => out.cache_read_tokens = v.min(MAX_TOKEN_VARINT),
             (7, WireValue::Bytes(b)) => {
                 if let Ok(s) = std::str::from_utf8(b)
                     && !s.is_empty()
@@ -255,11 +265,11 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
                 }
             }
             (9, WireValue::Varint(v)) => {
-                out.thinking_tokens = v;
+                out.thinking_tokens = v.min(MAX_TOKEN_VARINT);
                 has_thinking = true;
             }
             (10, WireValue::Varint(v)) => {
-                out.output_tokens = v;
+                out.output_tokens = v.min(MAX_TOKEN_VARINT);
                 has_response_output = true;
             }
             (11, WireValue::Bytes(b)) => {

@@ -27,6 +27,26 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Restricts a local state file to owner-only on Unix (0600). No-op on Windows.
+pub fn config_private_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Strict outbound identifier allowlist for any String that leaves the device in JSON.
+/// Blocks prompts, code, workspace paths, raw emails and control characters.
+pub fn sanitize_outbound_id(v: &str, max_len: usize) -> String {
+    v.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        .take(max_len)
+        .collect()
+}
+
 /// Verifies that none of the forbidden canary substrings appear in a serialized JSON string.
 pub fn assert_no_canary_leak(serialized: &str, canaries: &[&str]) -> Result<(), String> {
     for &needle in canaries {

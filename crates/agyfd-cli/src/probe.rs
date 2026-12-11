@@ -272,7 +272,7 @@ fn find_language_server_and_csrf() -> Option<(u32, String)> {
         if !line.contains("language_server") || !line.contains("--app_data_dir antigravity") {
             continue;
         }
-        let mut parts = line.trim().split_whitespace();
+        let mut parts = line.split_whitespace();
         let pid: u32 = parts.next()?.parse().ok()?;
         let args: Vec<&str> = parts.collect();
         for w in args.windows(2) {
@@ -286,10 +286,10 @@ fn find_language_server_and_csrf() -> Option<(u32, String)> {
         if let Ok(env_out) = Command::new("ps").args(["eww", "-p", &pid.to_string()]).output() {
             let env_str = String::from_utf8_lossy(&env_out.stdout);
             for token in env_str.split_whitespace() {
-                if let Some(val) = token.strip_prefix("ANTIGRAVITY_SERVER_CSRF_TOKEN=") {
-                    if !val.is_empty() {
-                        return Some((pid, val.to_string()));
-                    }
+                if let Some(val) = token.strip_prefix("ANTIGRAVITY_SERVER_CSRF_TOKEN=")
+                    && !val.is_empty()
+                {
+                    return Some((pid, val.to_string()));
                 }
             }
         }
@@ -394,10 +394,10 @@ fn find_listening_loopback_ports(pid: u32) -> Vec<u16> {
         if let Some(idx) = line.rfind(':') {
             let rest = &line[idx + 1..];
             let port_str = rest.split_whitespace().next().unwrap_or("");
-            if let Ok(port) = port_str.parse::<u16>() {
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
+            if let Ok(port) = port_str.parse::<u16>()
+                && !ports.contains(&port)
+            {
+                ports.push(port);
             }
         }
     }
@@ -577,10 +577,7 @@ fn parse_quota_groups_value(v: &Value, now_sec: i64, source: &str) -> Vec<QuotaS
         } else if gname.contains("gemini") || gdesc.contains("gemini") {
             "gemini"
         } else {
-            let slug: String = gname
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
+            let slug = crate::sync::safe_outbound_id(&gname, 48);
             if slug.is_empty() {
                 continue;
             }
@@ -618,12 +615,15 @@ fn parse_single_bucket(
         .and_then(|w| w.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let win_slug = match window.as_str() {
-        "weekly" | "7d" => "weekly",
-        "5h" | "five_hour" => "5h",
-        other if !other.is_empty() => other,
+    let win_slug: String = match window.as_str() {
+        "weekly" | "7d" => "weekly".to_string(),
+        "5h" | "five_hour" => "5h".to_string(),
+        other if !other.is_empty() => crate::sync::safe_outbound_id(other, 24),
         _ => return None,
     };
+    if win_slug.is_empty() {
+        return None;
+    }
 
     let remaining_fraction = b
         .get("remaining_fraction")

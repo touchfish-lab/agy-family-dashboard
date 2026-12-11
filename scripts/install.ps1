@@ -13,18 +13,14 @@ $ShaUrl = "$BaseUrl/$Asset.sha256"
 Write-Host "Downloading $Url ..."
 Invoke-WebRequest -Uri $Url -OutFile $TmpFile
 
-try {
-    $ShaResp = Invoke-WebRequest -Uri $ShaUrl -UseBasicParsing -ErrorAction Stop
-    $Expected = ($ShaResp.Content.Trim() -split '\s+')[0].ToLowerInvariant()
-    $Actual = (Get-FileHash -Path $TmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Expected -ne $Actual) {
-        Remove-Item -Force -ErrorAction SilentlyContinue $TmpFile
-        throw "SHA-256 checksum mismatch! expected=$Expected actual=$Actual"
-    }
-    Write-Host "SHA-256 checksum verified."
-} catch {
-    if ($_.Exception.Message -like "*checksum mismatch*") { throw }
+$ShaResp = Invoke-WebRequest -Uri $ShaUrl -UseBasicParsing -ErrorAction Stop
+$Expected = ($ShaResp.Content.Trim() -split '\s+')[0].ToLowerInvariant()
+$Actual = (Get-FileHash -Path $TmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($Expected -ne $Actual) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $TmpFile
+    throw "SHA-256 checksum mismatch! expected=$Expected actual=$Actual"
 }
+Write-Host "SHA-256 checksum verified."
 
 Move-Item -Force $TmpFile $Target
 

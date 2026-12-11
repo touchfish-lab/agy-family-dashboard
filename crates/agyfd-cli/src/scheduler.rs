@@ -71,13 +71,25 @@ pub fn uninstall_scheduler() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+/// Quotes a path for systemd ExecStart (which does NOT use shell quoting) without allowing
+/// newlines to inject additional unit directives.
+fn systemd_quote_exec(exe: &str) -> String {
+    let safe: String = exe
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '\'')
+        .collect();
+    format!("\"{safe}\" sync")
+}
+
+#[cfg(target_os = "linux")]
 fn install_linux_systemd(exe: &str) -> Result<()> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("missing home dir"))?;
     let unit_dir = home.join(".config/systemd/user");
     fs::create_dir_all(&unit_dir)?;
 
     let service = format!(
-        "[Unit]\nDescription=agy-family-dashboard periodic sync\n\n[Service]\nType=oneshot\nExecStart=\"{exe}\" sync\nNice=10\nIOSchedulingClass=idle\n"
+        "[Unit]\nDescription=agy-family-dashboard periodic sync\n\n[Service]\nType=oneshot\nExecStart={}\nNice=10\nIOSchedulingClass=idle\n",
+        systemd_quote_exec(exe)
     );
     let timer = "[Unit]\nDescription=Run agyfd sync every 10 minutes\n\n[Timer]\nOnBootSec=2m\nOnUnitActiveSec=10m\nRandomizedDelaySec=45\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
 
@@ -100,6 +112,12 @@ fn install_linux_systemd(exe: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+/// Shell single-quotes an arbitrary executable path so it can never inject extra crontab tokens.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "linux")]
 fn install_linux_crontab(exe: &str) -> Result<()> {
     let existing = Command::new("crontab")
         .arg("-l")
@@ -114,8 +132,12 @@ fn install_linux_crontab(exe: &str) -> Result<()> {
         .filter(|l| !l.contains("# agyfd-managed"))
         .map(str::to_string)
         .collect();
+    if lines.len() != existing.lines().filter(|l| !l.is_empty()).count() {
+        anyhow::bail!("refusing to rewrite a crontab containing managed-looking entries");
+    }
     lines.push(format!(
-        "*/10 * * * * \"{exe}\" sync >/dev/null 2>&1 # agyfd-managed"
+        "*/10 * * * * \"{}\" sync >/dev/null 2>&1 # agyfd-managed",
+        sh_quote(exe)
     ));
 
     let content = format!("{}\n", lines.join("\n"));

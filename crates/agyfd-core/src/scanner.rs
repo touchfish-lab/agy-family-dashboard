@@ -240,14 +240,21 @@ fn open_db_safely(db_path: &Path) -> Result<Option<SafeReadConn>> {
 }
 
 fn encode_sqlite_uri_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
+    let mut raw = path.to_string_lossy().replace('\\', "/");
+    // Windows canonical paths look like \\?\C:\... ; `file:` URIs require a leading slash
+    // and no UNC/verbatim prefix, otherwise SQLite cannot open the immutable snapshot.
+    if let Some(rest) = raw.strip_prefix("//?/") {
+        raw = rest.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 1);
+    if !raw.starts_with('/') {
+        out.push('/');
+    }
     for ch in raw.chars() {
         match ch {
             '%' => out.push_str("%25"),
             '?' => out.push_str("%3f"),
             '#' => out.push_str("%23"),
-            '\\' if cfg!(windows) => out.push('/'),
             c => out.push(c),
         }
     }
@@ -400,16 +407,27 @@ pub fn scan_single_db(
             continue;
         };
 
-        let turn_cascade_id = decoded
+        let turn_cascade_id_raw = decoded
             .cascade_id
             .as_deref()
-            .unwrap_or(&detected_cascade_id);
-        let response_key = decoded
+            .unwrap_or(&fallback_cascade_id);
+        // Keep the dedup namespace stable: cascade metadata can appear later in a DB, and
+        // using the LAST decoded row's cascade_id retroactively re-keys earlier turns.
+        let turn_cascade_id = crate::privacy::sanitize_outbound_id(turn_cascade_id_raw, 128);
+        let response_key_raw = decoded
             .response_id
             .clone()
             .or_else(|| decoded.generation_uuid.clone())
             .unwrap_or_else(|| format!("idx-{idx}"));
-        let dedup_key = format!("{turn_cascade_id}:{response_key}");
+        let response_key = crate::privacy::sanitize_outbound_id(&response_key_raw, 128);
+        // Include the per-DB path hash so two devices/databases with identical idx fallbacks
+        // cannot collide on `<cascade>:idx-N`.
+        let db_namespace = &fingerprint.path_hash[..16.min(fingerprint.path_hash.len())];
+        let dedup_key = format!("{db_namespace}:{turn_cascade_id}:{response_key}");
+        if turn_cascade_id.is_empty() || response_key.is_empty() {
+            parse_errors += 1;
+            continue;
+        }
 
         let turn_total = decoded
             .input_tokens

@@ -40,3 +40,99 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
   }
   return diff === 0;
 }
+
+function base64UrlDecode(input: string): ArrayBuffer {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(padded.padEnd(Math.ceil(padded.length / 4) * 4, '='));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+interface AccessCertKey {
+  kid: string;
+  alg: string;
+  n: string;
+  e: string;
+  kty?: string;
+  use?: string;
+}
+
+let jwksCache: { fetchedAt: number; keys: AccessCertKey[] } | null = null;
+
+async function loadAccessKeys(teamDomain: string): Promise<AccessCertKey[]> {
+  const now = Date.now();
+  if (jwksCache && now - jwksCache.fetchedAt < 300_000) return jwksCache.keys;
+  const url = `https://${teamDomain}/cdn-cgi/access/certs`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  if (!resp.ok) throw new Error(`CF Access certs HTTP ${resp.status}`);
+  const body = (await resp.json()) as { keys?: AccessCertKey[] };
+  const keys = (body.keys ?? []).filter(
+    (k) => k.kty === 'RSA' && k.alg === 'RS256' && k.kid && k.n && k.e,
+  );
+  if (keys.length === 0) throw new Error('CF Access certs contained no RS256 keys');
+  jwksCache = { fetchedAt: now, keys };
+  return keys;
+}
+
+async function importRsaKey(jwk: AccessCertKey): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'jwk',
+    { kty: 'RSA', alg: 'RS256', n: jwk.n, e: jwk.e, use: 'sig', key_ops: ['verify'] },
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+}
+
+/**
+ * Cryptographically verifies a Cloudflare Access JWT (RS256) against the team's JWKS and
+ * checks issuer, AUD tag, expiry and email. Without this, a caller-supplied
+ * `Cf-Access-Authenticated-User-Email` header would be an auth bypass.
+ */
+export async function verifyCfAccessJwt(
+  token: string,
+  teamDomain: string,
+  audience: string,
+): Promise<string | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [headerB64, payloadB64, sigB64] = parts;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(headerB64))) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64))) as {
+      iss?: string;
+      aud?: string[];
+      email?: string;
+      exp?: number;
+      nbf?: number;
+    };
+    const now = Math.floor(Date.now() / 1000);
+    if (payload.iss !== `https://${teamDomain}`) return null;
+    if (!Array.isArray(payload.aud) || !payload.aud.includes(audience)) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
+    if (typeof payload.nbf === 'number' && payload.nbf > now + 60) return null;
+    if (typeof payload.email !== 'string' || !payload.email.includes('@')) return null;
+
+    let keys = await loadAccessKeys(teamDomain);
+    let key = keys.find((k) => k.kid === header.kid);
+    if (!key) {
+      // Key rotation: force one refresh instead of trusting a stale cache.
+      jwksCache = null;
+      keys = await loadAccessKeys(teamDomain);
+      key = keys.find((k) => k.kid === header.kid);
+    }
+    if (!key) return null;
+    const cryptoKey = await importRsaKey(key);
+    const signature = base64UrlDecode(sigB64);
+    const signed = encoder.encode(`${headerB64}.${payloadB64}`);
+    const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, signature, signed);
+    return ok ? payload.email : null;
+  } catch {
+    return null;
+  }
+}

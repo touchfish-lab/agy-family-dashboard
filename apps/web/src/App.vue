@@ -160,6 +160,18 @@ async function loginAdmin() {
   }
 }
 
+function clearData() {
+  loadGeneration++;
+  overview.value = null;
+  membersData.value = null;
+  analyticsData.value = null;
+  auditData.value = null;
+  pricingData.value = null;
+  settingsData.value = null;
+  createdInvite.value = null;
+  selfInvite.value = null;
+}
+
 async function logout() {
   try {
     await apiFetch('/api/v1/auth/logout', { method: 'POST', body: '{}' }, false);
@@ -169,33 +181,47 @@ async function logout() {
   localStorage.removeItem('agyfd_admin_key');
   authenticated.value = false;
   viewerRole.value = null;
+  clearData();
 }
 
+let loadGeneration = 0;
 async function loadCurrentTab() {
+  // Ignore out-of-order responses when tabs/windows change rapidly.
+  const generation = ++loadGeneration;
+  const isCurrent = () => generation === loadGeneration;
   try {
-    if (activeTab.value === 'overview') {
-      overview.value = await apiFetch(
+    const tab = activeTab.value;
+    let data: any;
+    if (tab === 'overview') {
+      data = await apiFetch(
         `/api/v1/dashboard/overview?window=${overviewWindow.value}`,
         {},
         demo.value,
       );
-    } else if (activeTab.value === 'members') {
-      membersData.value = await apiFetch('/api/v1/dashboard/members', {}, demo.value);
-    } else if (activeTab.value === 'analytics') {
-      analyticsData.value = await apiFetch(
+    } else if (tab === 'members') {
+      data = await apiFetch('/api/v1/dashboard/members', {}, demo.value);
+    } else if (tab === 'analytics') {
+      data = await apiFetch(
         `/api/v1/dashboard/analytics?days=${analyticsDays.value}`,
         {},
         demo.value,
       );
-    } else if (activeTab.value === 'audit') {
-      auditData.value = await apiFetch('/api/v1/dashboard/audit', {}, demo.value);
-    } else if (activeTab.value === 'pricing') {
-      pricingData.value = await apiFetch('/api/v1/dashboard/pricing', {}, demo.value);
-    } else if (activeTab.value === 'settings') {
-      settingsData.value = await apiFetch('/api/v1/dashboard/settings', {}, demo.value);
+    } else if (tab === 'audit') {
+      data = await apiFetch('/api/v1/dashboard/audit', {}, demo.value);
+    } else if (tab === 'pricing') {
+      data = await apiFetch('/api/v1/dashboard/pricing', {}, demo.value);
+    } else {
+      data = await apiFetch('/api/v1/dashboard/settings', {}, demo.value);
     }
+    if (!isCurrent()) return;
+    if (tab === 'overview') overview.value = data;
+    else if (tab === 'members') membersData.value = data;
+    else if (tab === 'analytics') analyticsData.value = data;
+    else if (tab === 'audit') auditData.value = data;
+    else if (tab === 'pricing') pricingData.value = data;
+    else settingsData.value = data;
   } catch (e: any) {
-    notify(`加载失败: ${e.message}`);
+    if (isCurrent()) notify(`加载失败: ${e.message}`);
   }
 }
 
@@ -205,6 +231,7 @@ watch([activeTab, overviewWindow, analyticsDays], () => {
 
 function toggleDemo() {
   demo.value = !demo.value;
+  clearData();
   const u = new URL(window.location.href);
   if (demo.value) u.searchParams.set('demo', '1');
   else u.searchParams.delete('demo');

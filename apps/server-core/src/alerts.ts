@@ -48,10 +48,35 @@ export function validateWebhookUrl(raw: string): { ok: true; url: string } | { o
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { ok: false, error: 'webhook URL must use http or https' };
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  let host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  // Normalize both IPv4-mapped IPv6 forms (::ffff:127.0.0.1 and ::ffff:7f00:1) before checks.
+  if (host.includes(':')) {
+    const mapped = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/)
+      ?? host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped?.[1] && !mapped[2]) {
+      host = mapped[1];
+    } else if (mapped?.[1] && mapped[2]) {
+      const a = parseInt(mapped[1], 16);
+      const b = parseInt(mapped[2], 16);
+      host = `${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
+    }
+  }
+  // Any IPv6 literal that is not loopback/unspecified is not a supported webhook host;
+  // rejecting it here also blocks exotic IPv6 encodings of private ranges.
+  if (host.includes(':') && host !== '::1' && host !== '::') {
+    return { ok: false, error: 'webhook URL must not use IPv6 literals' };
+  }
+  // Numeric / alternate-notation IPv4 hosts (2130706433, 0x7f000001, 0177.0.0.1) bypass
+  // string prefix checks; reject any hostname that isn't a plain DNS name or IPv6 literal.
+  if (/^[0-9.]+$/.test(host) && !/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+    return { ok: false, error: 'webhook URL must not use numeric host forms' };
+  }
   if (
     host === 'localhost' ||
     host === '0.0.0.0' ||
+    parsed.username ||
+    parsed.password ||
+    (parsed.port && parsed.port !== '80' && parsed.port !== '443') ||
     host === '::1' ||
     host === '::' ||
     host.endsWith('.local') ||
@@ -158,6 +183,8 @@ export async function dispatchAlert(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    // Never follow redirects: a 30x to a private/metadata target would bypass URL validation.
+    redirect: 'manual',
     signal: AbortSignal.timeout(10_000),
   });
 

@@ -10,6 +10,8 @@ const DB_PATH = process.env.AGYFD_DB_PATH ?? './data/agyfd.db';
 const ADMIN_KEY = process.env.AGYFD_ADMIN_KEY ?? '';
 const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
 const TRUST_CF_ACCESS_HEADER = process.env.TRUST_CF_ACCESS_HEADER === 'true';
+const CF_ACCESS_TEAM_DOMAIN = process.env.CF_ACCESS_TEAM_DOMAIN;
+const CF_ACCESS_AUD = process.env.CF_ACCESS_AUD;
 const STATIC_DIR = resolve(process.env.AGYFD_WEB_DIR ?? join(import.meta.dirname, '../../web/dist'));
 const STATIC_PREFIX = STATIC_DIR.endsWith(sep) ? STATIC_DIR : `${STATIC_DIR}${sep}`;
 
@@ -23,6 +25,8 @@ const app = createApp({
   adminKey: ADMIN_KEY,
   publicBaseUrl: PUBLIC_BASE_URL,
   trustCfAccessHeader: TRUST_CF_ACCESS_HEADER,
+  cfAccessTeamDomain: CF_ACCESS_TEAM_DOMAIN,
+  cfAccessAud: CF_ACCESS_AUD,
 });
 
 const MIME: Record<string, string> = {

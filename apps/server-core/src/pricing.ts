@@ -17,17 +17,17 @@ export interface PricingRule {
 }
 
 /**
- * SQL subquery yielding the latest effective pricing rule per model_id (supports versioned pricing_rules).
+ * SQL join yielding the pricing rule that was effective AT THE TIME of each usage bucket.
+ * `computed_cost_micro_usd` is written with findPricingRule(bucket_15m), so reads must use the
+ * same version rather than MAX(effective_from), which retroactively re-attributes all history
+ * (and can pick a future-dated rule).
  */
-export const LATEST_PRICING_JOIN_SQL = `LEFT JOIN (
-  SELECT pr.model_id, pr.pool_id, pr.pool_weight_multiplier
-  FROM pricing_rules pr
-  INNER JOIN (
-    SELECT model_id, MAX(effective_from) AS max_eff
-    FROM pricing_rules
-    GROUP BY model_id
-  ) latest_pr ON latest_pr.model_id = pr.model_id AND latest_pr.max_eff = pr.effective_from
-) p ON p.model_id = u.model_id`;
+export const LATEST_PRICING_JOIN_SQL = `LEFT JOIN pricing_rules p
+  ON p.model_id = u.model_id
+ AND p.effective_from = (
+   SELECT MAX(pr.effective_from) FROM pricing_rules pr
+   WHERE pr.model_id = u.model_id AND pr.effective_from <= u.bucket_15m
+ )`;
 
 export interface TokenCounts {
   input_tokens: number;
@@ -61,7 +61,9 @@ export function computeCostMicroUsd(tokens: TokenCounts, rule: PricingRule): num
       totalOut * outputRate) /
     1_000_000;
 
-  return Math.round(cost);
+  // Clamp to SQLite INTEGER range: even a validated huge token count multiplied by the maximum
+  // admin-configurable rate must never produce a REAL/Infinity in an INTEGER column.
+  return Math.min(9_000_000_000_000_000, Math.max(0, Math.round(cost) || 0));
 }
 
 export async function findPricingRule(

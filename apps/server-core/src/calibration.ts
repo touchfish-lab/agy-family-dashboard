@@ -430,35 +430,42 @@ export async function evaluateMemberGuardrail(
   // Check active admin waiver
   const waiver = await db.queryOne<{ id: number }>(
     `SELECT id FROM guardrail_overrides
-     WHERE member_id = ? AND override_type = 'admin_waiver' AND expires_at > ?
+     WHERE member_id = ? AND override_type IN ('admin_waiver', 'burst_confirm') AND expires_at > ?
      LIMIT 1`,
     [memberId, now],
   );
 
-  // Latest active (non-outlier, non-disabled) snapshot per pool_id, deduplicated by MAX(id)
+  // Latest active (non-outlier) snapshot per pool_id. Disabled buckets are NOT excluded:
+  // SPEC.md documents `disabled: true, remaining_fraction: 1` for a 5h bucket locked by an
+  // exhausted weekly pool, and dropping it would make the guardrail see a fresh 100% pool.
   const latestPoolsRaw = await db.query<{
     id: number;
     pool_id: string;
     remaining_fraction: number;
     reset_at: number | null;
+    is_disabled: number;
   }>(
-    `SELECT q.id, q.pool_id, q.remaining_fraction, q.reset_at
+    `SELECT q.id, q.pool_id, q.remaining_fraction, q.reset_at, q.is_disabled
      FROM quota_snapshots q
      INNER JOIN (
        SELECT pool_id, MAX(captured_at) AS max_ts
        FROM quota_snapshots
-       WHERE is_outlier = 0 AND is_disabled = 0
+       WHERE is_outlier = 0
        GROUP BY pool_id
      ) latest ON latest.pool_id = q.pool_id AND latest.max_ts = q.captured_at
-     WHERE q.is_outlier = 0 AND q.is_disabled = 0
+     WHERE q.is_outlier = 0
      ORDER BY q.id DESC`,
   );
-  const latestPoolById = new Map<string, { remaining_fraction: number; reset_at: number | null }>();
+  const latestPoolById = new Map<
+    string,
+    { remaining_fraction: number; reset_at: number | null; is_disabled: number }
+  >();
   for (const row of latestPoolsRaw) {
     if (!latestPoolById.has(row.pool_id)) {
       latestPoolById.set(row.pool_id, {
         remaining_fraction: row.remaining_fraction,
         reset_at: row.reset_at,
+        is_disabled: row.is_disabled,
       });
     }
   }
@@ -489,16 +496,26 @@ export async function evaluateMemberGuardrail(
     const myFamilyWeighted = familyRows.find((t) => t.member_id === memberId)?.weighted_cost ?? 0;
     const rawSharePct = sumFamily > 0 ? (myFamilyWeighted / sumFamily) * 100 : 0;
 
-    // Lowest remaining fraction among pools belonging to this family
+    // Lowest remaining fraction among pools belonging to this family. A disabled 5h bucket
+    // reports remaining_fraction=1 but must never raise the effective family minimum above
+    // the exhausted weekly pool that locked it.
     let familyPoolRemPct = 100;
     let familyReset: number | null = null;
+    let hasEnabledPool = false;
     for (const [pid, snap] of latestPoolById.entries()) {
       if (!pid.startsWith(family)) continue;
+      if (snap.is_disabled === 1) continue;
+      hasEnabledPool = true;
       const pct = snap.remaining_fraction * 100;
       if (pct < familyPoolRemPct) {
         familyPoolRemPct = pct;
         familyReset = snap.reset_at;
       }
+    }
+    // Only disabled snapshots (weekly exhaustion): fail closed to 0% remaining so Tier 2/3
+    // still protects the family, rather than presenting a fake 100% available pool.
+    if (!hasEnabledPool && [...latestPoolById.keys()].some((pid) => pid.startsWith(family))) {
+      familyPoolRemPct = 0;
     }
 
     // Effective share of the *entire* pool consumed by this member = rawSharePct * poolConsumedFraction.
