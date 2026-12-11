@@ -80,10 +80,11 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [docker-image]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       packages: read
     steps:
-      - name: Deploy container to VPS via SSH
+      - name: Stream image and deploy container to VPS via SSH
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -93,6 +94,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_REPO: ghcr.io/${{ github.repository }}
         run: |
+          set -euo pipefail
           if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
             echo "DEPLOY_HOST or DEPLOY_SSH_KEY not configured; skipping auto-deploy."
             exit 0
@@ -105,13 +107,17 @@ jobs:
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          SSH_OPTS="-i ~/.ssh/deploy_key -p $PORT -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15"
 
-          ssh -i ~/.ssh/deploy_key -p "$PORT" \
-            -o StrictHostKeyChecking=accept-new \
-            -o BatchMode=yes \
-            -o ConnectTimeout=15 \
-            "${USER}@${DEPLOY_HOST}" \
-            "IMAGE='${IMAGE}' GHCR_USER='${GHCR_USER}' GHCR_TOKEN='${GHCR_TOKEN}' bash -s" <<'EOF'
+          # Pull on GitHub runner (fast, adjacent to GHCR) and stream compressed tarball directly to VPS
+          # so China VPS deployments never stall on pkg-containers.githubusercontent.com.
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+          docker pull --platform linux/amd64 "$IMAGE"
+
+          echo "Streaming $IMAGE to ${USER}@${DEPLOY_HOST} ..."
+          docker save "$IMAGE" | gzip -1 | ssh $SSH_OPTS "${USER}@${DEPLOY_HOST}" "gunzip | docker load"
+
+          ssh $SSH_OPTS "${USER}@${DEPLOY_HOST}" "IMAGE='${IMAGE}' bash -s" <<'EOF'
           set -euo pipefail
 
           APP_DIR="/opt/agy-family-dashboard"
@@ -120,9 +126,6 @@ jobs:
             exit 1
           fi
           mkdir -p "$APP_DIR/data"
-
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
-          docker pull "$IMAGE"
 
           docker rm -f agy-family-dashboard >/dev/null 2>&1 || true
           docker run -d \
