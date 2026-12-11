@@ -5,4 +5,3 @@ export * from './pricing.js';
 export * from './calibration.js';
 export * from './alerts.js';
 export * from './app.js';
-export * from './demo.js';

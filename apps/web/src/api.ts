@@ -1,19 +1,12 @@
-export function getDemoFlag(): boolean {
-  return new URLSearchParams(window.location.search).get('demo') === '1';
-}
-
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {},
-  demo = false,
 ): Promise<T> {
-  const sep = path.includes('?') ? '&' : '?';
-  const url = demo ? `${path}${sep}demo=1` : path;
   const headers = new Headers(options.headers ?? {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
-  const resp = await fetch(url, { ...options, headers, credentials: 'include' });
+  const resp = await fetch(path, { ...options, headers, credentials: 'include' });
   if (!resp.ok) {
     const txt = await resp.text();
     throw new Error(`${resp.status}: ${txt}`);
