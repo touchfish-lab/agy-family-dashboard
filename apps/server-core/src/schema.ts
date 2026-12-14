@@ -1,5 +1,6 @@
-import type { SqlDriver } from './db.js';
+import type { SqlDriver, SqlStatement } from './db.js';
 import { randomTokenHex } from './crypto.js';
+import { deriveGt200kRates } from './pricing.js';
 
 export const SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -175,6 +176,48 @@ export const SCHEMA_STATEMENTS: string[] = [
   )`,
 ];
 
+const AUTH_SESSION_REBUILD_STATEMENTS: string[] = [
+  // `CREATE TABLE IF NOT EXISTS` cannot repair old DBs whose auth_sessions.member_id was
+  // NOT NULL (admin sessions insert NULL). SQLite cannot ALTER a column's nullability, so
+  // copy into a correctly-shaped table and swap. Preserves every existing session.
+  `CREATE TABLE IF NOT EXISTS auth_sessions_migrated (
+    session_sha256 TEXT PRIMARY KEY,
+    member_id TEXT REFERENCES members(id),
+    role TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `INSERT OR IGNORE INTO auth_sessions_migrated
+     (session_sha256, member_id, role, expires_at, created_at)
+   SELECT session_sha256, member_id, role, expires_at, created_at FROM auth_sessions`,
+  `DROP TABLE auth_sessions`,
+  `ALTER TABLE auth_sessions_migrated RENAME TO auth_sessions`,
+];
+
+// Composite indexes for the hot lookups that previously scanned full tables (EXPLAIN verified):
+// /join device count, both auth_sessions DELETEs, the per-sync guardrail waiver, cron
+// cleanup of tickets/invites/deliveries, and ghost_drop/audit event lookups.
+const INDEX_STATEMENTS: string[] = [
+  `CREATE INDEX IF NOT EXISTS idx_devices_member_revoked ON devices(member_id, revoked_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_sessions_member ON auth_sessions(member_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_guardrail_overrides_lookup
+     ON guardrail_overrides(member_id, override_type, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_guardrail_overrides_expires ON guardrail_overrides(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_events_type_status_time
+     ON audit_events(event_type, status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_invites_expires ON invites(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_tickets_expires ON auth_tickets(expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_alert_deliveries_sent_at ON alert_deliveries(sent_at)`,
+];
+
+export const MIGRATIONS: Array<{ version: number; statements: string[] }> = [
+  // v1: full baseline DDL, system settings and pricing seeds (previously replayed on every cron).
+  { version: 1, statements: SCHEMA_STATEMENTS },
+  // v2: repair legacy auth_sessions and add the missing composite indexes.
+  { version: 2, statements: [...AUTH_SESSION_REBUILD_STATEMENTS, ...INDEX_STATEMENTS] },
+];
+
 export interface DefaultPricingSeed {
   model_id: string;
   pool_id: 'gemini' | 'claude';
@@ -190,173 +233,37 @@ export interface DefaultPricingSeed {
   source_note: string;
 }
 
-// Micro-USD per 1M tokens (e.g., $2.00 / 1M = 2_000_000 micro-USD)
+// Micro-USD per 1M tokens (e.g., $2.00 / 1M = 2_000_000 micro-USD).
+// The >=200k rates are derived by the same formula the admin pricing API uses.
+function seed(
+  model_id: string,
+  pool_id: 'gemini' | 'claude',
+  input: number, cache_write: number, cache_read: number, output: number,
+  pool_weight_multiplier: number, source_note: string,
+): DefaultPricingSeed {
+  const gt = deriveGt200kRates(input, cache_write, cache_read, output);
+  return {
+    model_id, pool_id, input, cache_write, cache_read, output,
+    ...gt, pool_weight_multiplier, source_note,
+  };
+}
+
 export const DEFAULT_PRICING_SEEDS: DefaultPricingSeed[] = [
-  {
-    model_id: 'gemini-4-neon',
-    pool_id: 'gemini',
-    input: 2_500_000,
-    cache_write: 3_125_000,
-    cache_read: 250_000,
-    output: 15_000_000,
-    input_gt200k: 5_000_000,
-    cache_write_gt200k: 6_250_000,
-    cache_read_gt200k: 500_000,
-    output_gt200k: 22_500_000,
-    pool_weight_multiplier: 1.5,
-    source_note: 'Default Gemini 4 Neon estimate (calibratable)',
-  },
-  {
-    model_id: 'gemini-4-argon',
-    pool_id: 'gemini',
-    input: 3_000_000,
-    cache_write: 3_750_000,
-    cache_read: 300_000,
-    output: 18_000_000,
-    input_gt200k: 6_000_000,
-    cache_write_gt200k: 7_500_000,
-    cache_read_gt200k: 600_000,
-    output_gt200k: 27_000_000,
-    pool_weight_multiplier: 3.0,
-    source_note: 'Default Gemini 4 Argon (3x calibrated pool weight)',
-  },
-  {
-    model_id: 'gemini-4-carbon',
-    pool_id: 'gemini',
-    input: 1_250_000,
-    cache_write: 1_562_500,
-    cache_read: 125_000,
-    output: 10_000_000,
-    input_gt200k: 2_500_000,
-    cache_write_gt200k: 3_125_000,
-    cache_read_gt200k: 250_000,
-    output_gt200k: 15_000_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Default Gemini 4 Carbon estimate',
-  },
-  {
-    model_id: 'gemini-4-hydrogen',
-    pool_id: 'gemini',
-    input: 350_000,
-    cache_write: 437_500,
-    cache_read: 35_000,
-    output: 2_500_000,
-    input_gt200k: 700_000,
-    cache_write_gt200k: 875_000,
-    cache_read_gt200k: 70_000,
-    output_gt200k: 3_750_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Default Gemini 4 Hydrogen estimate',
-  },
-  {
-    model_id: 'gemini-3-1-pro-high',
-    pool_id: 'gemini',
-    input: 2_000_000,
-    cache_write: 2_500_000,
-    cache_read: 200_000,
-    output: 12_000_000,
-    input_gt200k: 4_000_000,
-    cache_write_gt200k: 5_000_000,
-    cache_read_gt200k: 400_000,
-    output_gt200k: 18_000_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Gemini 3.1 Pro High public API rate',
-  },
-  {
-    model_id: 'gemini-3-1-pro-low',
-    pool_id: 'gemini',
-    input: 1_250_000,
-    cache_write: 1_562_500,
-    cache_read: 125_000,
-    output: 10_000_000,
-    input_gt200k: 2_500_000,
-    cache_write_gt200k: 3_125_000,
-    cache_read_gt200k: 250_000,
-    output_gt200k: 15_000_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Gemini 3.1 Pro Low public API rate',
-  },
-  {
-    model_id: 'gemini-3-flash',
-    pool_id: 'gemini',
-    input: 300_000,
-    cache_write: 375_000,
-    cache_read: 30_000,
-    output: 2_500_000,
-    input_gt200k: 600_000,
-    cache_write_gt200k: 750_000,
-    cache_read_gt200k: 60_000,
-    output_gt200k: 3_750_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Gemini 3 Flash public API rate',
-  },
-  {
-    model_id: 'claude-sonnet-4-6',
-    pool_id: 'claude',
-    input: 3_000_000,
-    cache_write: 3_750_000,
-    cache_read: 300_000,
-    output: 15_000_000,
-    input_gt200k: 6_000_000,
-    cache_write_gt200k: 7_500_000,
-    cache_read_gt200k: 600_000,
-    output_gt200k: 22_500_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Claude Sonnet 4.6 API rate',
-  },
-  {
-    model_id: 'claude-opus-4-6-thinking',
-    pool_id: 'claude',
-    input: 5_000_000,
-    cache_write: 6_250_000,
-    cache_read: 500_000,
-    output: 25_000_000,
-    input_gt200k: 10_000_000,
-    cache_write_gt200k: 12_500_000,
-    cache_read_gt200k: 1_000_000,
-    output_gt200k: 37_500_000,
-    pool_weight_multiplier: 1.2,
-    source_note: 'Claude Opus 4.6 Thinking API rate',
-  },
-  {
-    model_id: 'claude-sonnet-5-5',
-    pool_id: 'claude',
-    input: 3_000_000,
-    cache_write: 3_750_000,
-    cache_read: 300_000,
-    output: 15_000_000,
-    input_gt200k: 6_000_000,
-    cache_write_gt200k: 7_500_000,
-    cache_read_gt200k: 600_000,
-    output_gt200k: 22_500_000,
-    pool_weight_multiplier: 1.0,
-    source_note: 'Claude Sonnet 5.5 API rate',
-  },
-  {
-    model_id: 'claude-opus-5-5',
-    pool_id: 'claude',
-    input: 5_000_000,
-    cache_write: 6_250_000,
-    cache_read: 500_000,
-    output: 25_000_000,
-    input_gt200k: 10_000_000,
-    cache_write_gt200k: 12_500_000,
-    cache_read_gt200k: 1_000_000,
-    output_gt200k: 37_500_000,
-    pool_weight_multiplier: 1.25,
-    source_note: 'Claude Opus 5.5 API rate',
-  },
+  seed('gemini-4-neon', 'gemini', 2_500_000, 3_125_000, 250_000, 15_000_000, 1.5, 'Default Gemini 4 Neon estimate (calibratable)'),
+  seed('gemini-4-argon', 'gemini', 3_000_000, 3_750_000, 300_000, 18_000_000, 3.0, 'Default Gemini 4 Argon (3x calibrated pool weight)'),
+  seed('gemini-4-carbon', 'gemini', 1_250_000, 1_562_500, 125_000, 10_000_000, 1.0, 'Default Gemini 4 Carbon estimate'),
+  seed('gemini-4-hydrogen', 'gemini', 350_000, 437_500, 35_000, 2_500_000, 1.0, 'Default Gemini 4 Hydrogen estimate'),
+  seed('gemini-3-1-pro-high', 'gemini', 2_000_000, 2_500_000, 200_000, 12_000_000, 1.0, 'Gemini 3.1 Pro High public API rate'),
+  seed('gemini-3-1-pro-low', 'gemini', 1_250_000, 1_562_500, 125_000, 10_000_000, 1.0, 'Gemini 3.1 Pro Low public API rate'),
+  seed('gemini-3-flash', 'gemini', 300_000, 375_000, 30_000, 2_500_000, 1.0, 'Gemini 3 Flash public API rate'),
+  seed('claude-sonnet-4-6', 'claude', 3_000_000, 3_750_000, 300_000, 15_000_000, 1.0, 'Claude Sonnet 4.6 API rate'),
+  seed('claude-opus-4-6-thinking', 'claude', 5_000_000, 6_250_000, 500_000, 25_000_000, 1.2, 'Claude Opus 4.6 Thinking API rate'),
+  seed('claude-sonnet-5-5', 'claude', 3_000_000, 3_750_000, 300_000, 15_000_000, 1.0, 'Claude Sonnet 5.5 API rate'),
+  seed('claude-opus-5-5', 'claude', 5_000_000, 6_250_000, 500_000, 25_000_000, 1.25, 'Claude Opus 5.5 API rate'),
 ];
 
-export async function initializeSchema(db: SqlDriver): Promise<void> {
-  for (const stmt of SCHEMA_STATEMENTS) {
-    await db.execute(stmt);
-  }
-
-  const now = Math.floor(Date.now() / 1000);
-  const existingSalt = await db.queryOne<{ value: string }>(
-    `SELECT value FROM system_settings WHERE key = 'family_salt'`,
-  );
+/** Returns the statements that seed settings and pricing rules for migration v1. */
+function baselineSeedStatements(now: number, existingSalt: boolean): SqlStatement[] {
   const defaults: Array<[string, string]> = [
     ...(existingSalt ? [] : ([['family_salt', randomTokenHex(16)]] as Array<[string, string]>)),
     ['min_client_version', '0.1.0'],
@@ -366,12 +273,12 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
     ['quota_retention_days', '90'],
   ];
 
-  const seedStatements = [
+  return [
     ...defaults.map(([k, v]) => ({
       sql: `INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)`,
       params: [k, v, now],
     })),
-    ...DEFAULT_PRICING_SEEDS.map((seed) => ({
+    ...DEFAULT_PRICING_SEEDS.map((s) => ({
       sql: `INSERT OR IGNORE INTO pricing_rules (
         model_id, effective_from, pool_id,
         input_per_m_micro_usd, cache_write_per_m_micro_usd,
@@ -381,20 +288,76 @@ export async function initializeSchema(db: SqlDriver): Promise<void> {
         pool_weight_multiplier, source_note
       ) VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
-        seed.model_id,
-        seed.pool_id,
-        seed.input,
-        seed.cache_write,
-        seed.cache_read,
-        seed.output,
-        seed.input_gt200k,
-        seed.cache_write_gt200k,
-        seed.cache_read_gt200k,
-        seed.output_gt200k,
-        seed.pool_weight_multiplier,
-        seed.source_note,
+        s.model_id,
+        s.pool_id,
+        s.input,
+        s.cache_write,
+        s.cache_read,
+        s.output,
+        s.input_gt200k,
+        s.cache_write_gt200k,
+        s.cache_read_gt200k,
+        s.output_gt200k,
+        s.pool_weight_multiplier,
+        s.source_note,
       ],
     })),
   ];
-  await db.batch(seedStatements);
+}
+
+const SCHEMA_VERSION_KEY = 'schema_version';
+const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+
+/**
+ * Reads `system_settings.schema_version` and applies only the outstanding ordered migrations.
+ * Once current, subsequent calls cost a single indexed SELECT — safe to keep behind the
+ * `ensureSchema` middleware on every /api/* request.
+ */
+export async function initializeSchema(db: SqlDriver): Promise<void> {
+  let version = 0;
+  try {
+    const row = await db.queryOne<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = ?`,
+      [SCHEMA_VERSION_KEY],
+    );
+    version = Math.max(0, Math.floor(Number(row?.value ?? 0)) || 0);
+  } catch {
+    // Empty database or legacy DB without system_settings yet: run the baseline.
+    version = 0;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  for (const migration of MIGRATIONS) {
+    if (migration.version <= version) continue;
+    for (const stmt of migration.statements) {
+      await db.execute(stmt);
+    }
+    let seed: SqlStatement[] = [];
+    if (migration.version === 1) {
+      let existingSalt = false;
+      try {
+        existingSalt = Boolean(
+          await db.queryOne<{ value: string }>(
+            `SELECT value FROM system_settings WHERE key = 'family_salt'`,
+          ),
+        );
+      } catch {
+        existingSalt = false;
+      }
+      seed = baselineSeedStatements(now, existingSalt);
+    }
+    // The version marker is committed together with the migration's final statement so a
+    // partial batch never leaves the DB claiming a version it hasn't fully applied.
+    seed.push({
+      sql: `INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      params: [SCHEMA_VERSION_KEY, String(migration.version), now],
+    });
+    await db.batch(seed);
+    version = migration.version;
+  }
+  if (version < LATEST_SCHEMA_VERSION) {
+    // Defensive: only reachable if a migration above was skipped unexpectedly.
+    throw new Error(`schema version ${version} is older than ${LATEST_SCHEMA_VERSION}`);
+  }
 }

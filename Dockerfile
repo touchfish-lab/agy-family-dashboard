@@ -23,6 +23,8 @@ ENV HOST=0.0.0.0
 ENV PORT=8787
 ENV AGYFD_DB_PATH=/data/agyfd.db
 ENV AGYFD_WEB_DIR=/app/apps/web/dist
+ARG AGYFD_BUILD_VERSION=0.1.0
+ENV AGYFD_BUILD_VERSION=$AGYFD_BUILD_VERSION
 
 RUN mkdir -p /data && chown node:node /data
 

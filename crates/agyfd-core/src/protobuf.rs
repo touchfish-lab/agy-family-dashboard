@@ -12,6 +12,12 @@ pub enum ProtoError {
     VarintOverflow,
     #[error("invalid field number 0")]
     InvalidFieldNumber,
+    #[error("protobuf field count exceeds {MAX_WIRE_FIELDS}")]
+    TooManyFields,
+    #[error("packed varint count exceeds {MAX_PACKED_VARINTS}")]
+    TooManyPackedVarints,
+    #[error("protobuf nested decode depth exceeds {MAX_DECODE_DEPTH}")]
+    DecodeDepthExceeded,
 }
 
 #[derive(Debug, Clone)]
@@ -29,11 +35,19 @@ pub struct WireField<'a> {
 }
 
 pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ProtoError> {
+    // Cap a single varint at 10 bytes (ceil(64/7)); read_varint already rejects shifts >= 64,
+    // but an early byte-count guard also bounds work on a malformed continuation-only blob.
+    const MAX_VARINT_BYTES: usize = 10;
+    let mut bytes_read = 0usize;
     let mut result: u64 = 0;
     let mut shift: u32 = 0;
     loop {
         if *pos >= buf.len() {
             return Err(ProtoError::UnexpectedEof);
+        }
+        bytes_read += 1;
+        if bytes_read > MAX_VARINT_BYTES {
+            return Err(ProtoError::VarintOverflow);
         }
         let byte = buf[*pos];
         *pos += 1;
@@ -49,9 +63,24 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ProtoError> {
 }
 
 const MAX_WIRE_FIELDS: usize = 4096;
-const MAX_TOKEN_VARINT: u64 = 9_000_000_000_000_000; // < i64::MAX, safe for SQLite SUM
+/// A packed `field 2` step-index array normally holds a handful of varints; cap it so a corrupt
+/// or adversarial blob cannot allocate an unbounded Vec or monopolise the scanner.
+const MAX_PACKED_VARINTS: usize = 4096;
+/// Nested `gen_metadata -> chat_model -> usage/timing/kv` decoding must never recurse without
+/// bound (proto length-delimited fields can nest arbitrarily deep).
+const MAX_DECODE_DEPTH: usize = 4;
+const MAX_TOKEN_VARINT: u64 = 1_000_000_000; // <= MAX_TOKEN_COUNT; safe for SQLite TOTAL/SUM
 
 pub fn decode_wire_fields(buf: &[u8]) -> Result<Vec<WireField<'_>>, ProtoError> {
+    decode_wire_fields_at(buf, 0)
+}
+
+/// `depth` counts already-entered nested sub-messages (top level = 0). Nested wire-format
+/// errors are protocol drift and must propagate to `parse_errors` instead of being swallowed.
+fn decode_wire_fields_at(buf: &[u8], depth: usize) -> Result<Vec<WireField<'_>>, ProtoError> {
+    if depth > MAX_DECODE_DEPTH {
+        return Err(ProtoError::DecodeDepthExceeded);
+    }
     let mut pos = 0;
     let mut fields = Vec::new();
     while pos < buf.len() {
@@ -64,7 +93,7 @@ pub fn decode_wire_fields(buf: &[u8]) -> Result<Vec<WireField<'_>>, ProtoError> 
         let field_num = field_num_raw as u32;
         let wire_type = (tag & 0x07) as u8;
         if fields.len() >= MAX_WIRE_FIELDS {
-            return Err(ProtoError::InvalidWireType(255));
+            return Err(ProtoError::TooManyFields);
         }
         let value = match wire_type {
             0 => WireValue::Varint(read_varint(buf, &mut pos)?),
@@ -107,6 +136,9 @@ pub fn decode_packed_varints(buf: &[u8]) -> Result<Vec<u64>, ProtoError> {
     let mut pos = 0;
     let mut out = Vec::new();
     while pos < buf.len() {
+        if out.len() >= MAX_PACKED_VARINTS {
+            return Err(ProtoError::TooManyPackedVarints);
+        }
         out.push(read_varint(buf, &mut pos)?);
     }
     Ok(out)
@@ -129,25 +161,28 @@ pub struct DecodedGenMetadata {
     pub thinking_tokens: u64,
     pub output_tokens: u64,
     pub has_usage_stats: bool,
+    /// Count of optional (non-billable) nested sub-messages with wire-format drift. Kept
+    /// separate from the token stats so one corrupt `kv`/`timing` sibling can never drop a
+    /// generation's billable usage; the scanner adds this to `parse_errors`.
+    pub optional_drift_count: u64,
 }
 
 /// Decodes a `gen_metadata.data` protobuf blob from Antigravity SQLite databases.
 /// Strictly extracts only numeric token counts, model identifiers, step indices, and timestamps.
 /// Never reads or retains prompt/response text fields.
 pub fn decode_gen_metadata(buf: &[u8]) -> Result<DecodedGenMetadata, ProtoError> {
-    let top_fields = decode_wire_fields(buf)?;
+    let top_fields = decode_wire_fields_at(buf, 0)?;
     let mut out = DecodedGenMetadata::default();
 
     for f in top_fields {
         match (f.number, f.value) {
             (1, WireValue::Bytes(chat_model_bytes)) => {
-                decode_chat_model(chat_model_bytes, &mut out)?;
+                decode_chat_model(chat_model_bytes, 1, &mut out)?;
             }
             (2, WireValue::Bytes(packed)) => {
-                if let Ok(vals) = decode_packed_varints(packed) {
-                    out.step_indices
-                        .extend(vals.into_iter().map(|v| v as i64));
-                }
+                // A malformed packed `step_indices` blob is protocol drift, not an empty list.
+                let vals = decode_packed_varints(packed)?;
+                out.step_indices.extend(vals.into_iter().map(|v| v as i64));
             }
             (2, WireValue::Varint(v)) => {
                 out.step_indices.push(v as i64);
@@ -167,32 +202,43 @@ pub fn decode_gen_metadata(buf: &[u8]) -> Result<DecodedGenMetadata, ProtoError>
     Ok(out)
 }
 
-fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), ProtoError> {
-    let fields = decode_wire_fields(buf)?;
+fn decode_chat_model(
+    buf: &[u8],
+    depth: usize,
+    out: &mut DecodedGenMetadata,
+) -> Result<(), ProtoError> {
+    let fields = decode_wire_fields_at(buf, depth)?;
     for f in fields {
         match (f.number, f.value) {
             (3, WireValue::Varint(enum_id)) => {
                 out.model_enum_id = Some(enum_id);
             }
             (4, WireValue::Bytes(usage_bytes)) => {
-                decode_usage_stats(usage_bytes, out)?;
+                decode_usage_stats(usage_bytes, depth + 1, out)?;
             }
             (9, WireValue::Bytes(timing_bytes)) => {
-                // Optional embedded timestamp: field 4 (varint seconds or sub-message field 1)
-                if let Ok(tf) = decode_wire_fields(timing_bytes) {
-                    for t in tf {
-                        match (t.number, t.value) {
-                            (4, WireValue::Varint(sec)) if is_plausible_unix_sec(sec) => {
-                                out.timestamp_sec = Some(sec as i64);
-                            }
-                            (4, WireValue::Bytes(sub)) => {
-                                if let Some(sec) = decode_timestamp_seconds(sub) {
-                                    out.timestamp_sec = Some(sec);
+                // Optional embedded timestamp: field 4 (varint seconds or sub-message field 1).
+                // A corrupt optional timing blob is counted as drift, not fatal: the token
+                // counts in a sibling `usage_stats` field are still billable.
+                match decode_wire_fields_at(timing_bytes, depth + 1) {
+                    Ok(tf) => {
+                        for t in tf {
+                            match (t.number, t.value) {
+                                (4, WireValue::Varint(sec)) if is_plausible_unix_sec(sec) => {
+                                    out.timestamp_sec = Some(sec as i64);
                                 }
+                                (4, WireValue::Bytes(sub)) => {
+                                    match decode_timestamp_seconds(sub, depth + 2) {
+                                        Ok(Some(sec)) => out.timestamp_sec = Some(sec),
+                                        Ok(None) => {}
+                                        Err(_) => out.optional_drift_count += 1,
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
+                    Err(_) => out.optional_drift_count += 1,
                 }
             }
             (19, WireValue::Bytes(model_bytes)) => {
@@ -205,8 +251,9 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
                 }
             }
             (20, WireValue::Bytes(kv_bytes)) => {
-                if let Some((k, v)) = decode_kv_entry(kv_bytes) {
-                    match k.as_str() {
+                // A corrupt optional kv entry is counted as drift but must not abort the row.
+                match decode_kv_entry(kv_bytes, depth + 1) {
+                    Ok(Some((k, v))) => match k.as_str() {
                         "model_enum" => out.model_enum_str = Some(v),
                         "last_step_index" => {
                             if let Ok(idx) = v.parse::<i64>() {
@@ -217,7 +264,9 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
                             out.cascade_id = Some(v);
                         }
                         _ => {}
-                    }
+                    },
+                    Ok(None) => {}
+                    Err(_) => out.optional_drift_count += 1,
                 }
             }
             _ => {}
@@ -226,8 +275,12 @@ fn decode_chat_model(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pro
     Ok(())
 }
 
-fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), ProtoError> {
-    let fields = decode_wire_fields(buf)?;
+fn decode_usage_stats(
+    buf: &[u8],
+    depth: usize,
+    out: &mut DecodedGenMetadata,
+) -> Result<(), ProtoError> {
+    let fields = decode_wire_fields_at(buf, depth)?;
     out.has_usage_stats = true;
 
     let mut total_output_fallback: u64 = 0;
@@ -297,8 +350,9 @@ fn decode_usage_stats(buf: &[u8], out: &mut DecodedGenMetadata) -> Result<(), Pr
     Ok(())
 }
 
-fn decode_kv_entry(buf: &[u8]) -> Option<(String, String)> {
-    let fields = decode_wire_fields(buf).ok()?;
+/// Returns `Ok(None)` for a well-formed but unknown kv entry; `Err` for wire-format drift.
+fn decode_kv_entry(buf: &[u8], depth: usize) -> Result<Option<(String, String)>, ProtoError> {
+    let fields = decode_wire_fields_at(buf, depth)?;
     let mut key = None;
     let mut val = None;
     for f in fields {
@@ -308,37 +362,40 @@ fn decode_kv_entry(buf: &[u8]) -> Option<(String, String)> {
             _ => {}
         }
     }
-    match (key, val) {
+    Ok(match (key, val) {
         (Some(k), Some(v)) => Some((k, v)),
+        // Missing/invalid UTF-8 key or value is a legitimately unknown entry, not corruption.
         _ => None,
-    }
+    })
 }
 
 /// Decodes `steps.metadata` field 1 (`google.protobuf.Timestamp`) to Unix seconds.
-pub fn decode_step_metadata_timestamp(buf: &[u8]) -> Option<i64> {
-    let fields = decode_wire_fields(buf).ok()?;
+/// Wire-format errors from protocol drift are reported through [`ProtoError`] so `scan_single_db`
+/// can count them instead of silently treating the row as timestamp-less.
+pub fn decode_step_metadata_timestamp(buf: &[u8]) -> Result<Option<i64>, ProtoError> {
+    let fields = decode_wire_fields_at(buf, 0)?;
     for f in fields {
         if f.number == 1
             && let WireValue::Bytes(ts_bytes) = f.value
-            && let Some(sec) = decode_timestamp_seconds(ts_bytes)
+            && let Some(sec) = decode_timestamp_seconds(ts_bytes, 1)?
         {
-            return Some(sec);
+            return Ok(Some(sec));
         }
     }
-    None
+    Ok(None)
 }
 
-fn decode_timestamp_seconds(buf: &[u8]) -> Option<i64> {
-    let fields = decode_wire_fields(buf).ok()?;
+fn decode_timestamp_seconds(buf: &[u8], depth: usize) -> Result<Option<i64>, ProtoError> {
+    let fields = decode_wire_fields_at(buf, depth)?;
     for f in fields {
         if f.number == 1
             && let WireValue::Varint(sec) = f.value
             && is_plausible_unix_sec(sec)
         {
-            return Some(sec as i64);
+            return Ok(Some(sec as i64));
         }
     }
-    None
+    Ok(None)
 }
 
 fn is_plausible_unix_sec(sec: u64) -> bool {

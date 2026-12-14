@@ -12,12 +12,11 @@ dependencies = [
  "clap",
  "dirs",
  "fs2",
- "hex",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -194,7 +193,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]

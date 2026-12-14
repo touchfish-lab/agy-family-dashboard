@@ -6,7 +6,15 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $Asset = "agyfd-windows-x86_64.exe"
 $Target = Join-Path $InstallDir "agyfd.exe"
 $TmpFile = Join-Path $env:TEMP "$Asset.$PID.tmp"
-$BaseUrl = "https://github.com/$Repo/releases/latest/download"
+# Pin a complete release with $env:AGYFD_VERSION = "vX.Y.Z" if `latest` is partially uploaded.
+$ReleaseTag = if ($env:AGYFD_VERSION) { $env:AGYFD_VERSION } else { "latest" }
+if ($ReleaseTag -eq "latest") {
+    $BaseUrl = "https://github.com/$Repo/releases/latest/download"
+} elseif ($ReleaseTag -match '^v[A-Za-z0-9._-]+$') {
+    $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
+} else {
+    throw "AGYFD_VERSION must be a release tag like v0.1.0 (or unset for latest)"
+}
 $Url = "$BaseUrl/$Asset"
 $ShaUrl = "$BaseUrl/$Asset.sha256"
 

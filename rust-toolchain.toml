@@ -1,0 +1,5 @@
+[toolchain]
+# Matches `[workspace.package] rust-version`; the 2024 edition + let-chains need >= 1.88.
+channel = "1.88"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -6,17 +6,24 @@ mod sync;
 
 use std::fs;
 use std::process::Command;
+use std::time::Duration;
 
 use agyfd_core::ledger::LocalLedger;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
 use crate::config::ClientConfig;
-use crate::hooks::{are_hooks_installed, handle_pre_invocation, handle_stop, install_hooks, uninstall_hooks};
+use crate::hooks::{
+    are_hooks_installed, handle_pre_invocation, handle_stop, install_hooks, uninstall_hooks,
+};
 use crate::probe::detect_ssh_host_hints;
+#[cfg(target_os = "linux")]
+use crate::scheduler::remove_crontab_backups;
 use crate::scheduler::{install_scheduler, uninstall_scheduler};
-use crate::sync::{execute_join, parse_join_uri, request_open_url, run_sync, CLIENT_VERSION};
+use crate::sync::{
+    CLIENT_VERSION, execute_join, parse_join_uri, request_open_url, require_https, run_sync,
+};
 
 #[derive(Parser)]
 #[command(
@@ -181,28 +188,26 @@ fn main() -> Result<()> {
             background,
             dry_run,
             skip_quota,
-        } => {
-            match run_sync(dry_run, skip_quota) {
-                Ok(payload) => {
-                    if dry_run {
-                        println!("{}", serde_json::to_string_pretty(&payload)?);
-                    } else if !background {
-                        println!(
-                            "Synced {} 15m bucket(s), {} quota snapshot(s) [mode={:?}, confidence={:?}]",
-                            payload.buckets.len(),
-                            payload.quota_snapshots.len(),
-                            payload.account_mode,
-                            payload.account_confidence
-                        );
-                    }
-                }
-                Err(e) => {
-                    if !background {
-                        return Err(e);
-                    }
+        } => match run_sync(dry_run, skip_quota) {
+            Ok(payload) => {
+                if dry_run {
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else if !background {
+                    println!(
+                        "Synced {} 15m bucket(s), {} quota snapshot(s) [mode={:?}, confidence={:?}]",
+                        payload.buckets.len(),
+                        payload.quota_snapshots.len(),
+                        payload.account_mode,
+                        payload.account_confidence
+                    );
                 }
             }
-        }
+            Err(e) => {
+                if !background {
+                    return Err(e);
+                }
+            }
+        },
         Commands::Status => {
             let cfg = ClientConfig::load()?;
             let ledger = LocalLedger::open(&ClientConfig::ledger_path()?)?;
@@ -212,13 +217,31 @@ fn main() -> Result<()> {
             println!("Device:      {} ({})", cfg.device_name, cfg.device_id);
             println!("Server:      {}", cfg.server_url);
             println!("Version:     {}", CLIENT_VERSION);
-            println!("Hooks:       {}", if are_hooks_installed() { "active" } else { "inactive" });
+            println!(
+                "Hooks:       {}",
+                if are_hooks_installed() {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            );
             println!("Dirty 15m:   {} bucket(s) pending", dirty);
-            println!("Guardrail:   Tier {} (usage {:.1}% / share {:.1}%, pool {:.1}%)", g.tier, g.current_usage_pct, g.member_share_pct, g.pool_remaining_pct);
+            println!(
+                "Sync queue:  {} queued payload(s), {} discarded by expiry/retry policy",
+                ledger.queued_payload_count()?,
+                ledger.queue_discarded_count()?,
+            );
+            println!(
+                "Guardrail:   Tier {} (usage {:.1}% / share {:.1}%, pool {:.1}%)",
+                g.tier, g.current_usage_pct, g.member_share_pct, g.pool_remaining_pct
+            );
             if let Ok(root) = ClientConfig::gemini_root() {
                 let ssh_hosts = detect_ssh_host_hints(&root);
                 if !ssh_hosts.is_empty() {
-                    println!("SSH Hosts:   {} (remember to bind remote hosts)", ssh_hosts.join(", "));
+                    println!(
+                        "SSH Hosts:   {} (remember to bind remote hosts)",
+                        ssh_hosts.join(", ")
+                    );
                 }
             }
         }
@@ -226,7 +249,9 @@ fn main() -> Result<()> {
             let ledger = LocalLedger::open(&ClientConfig::ledger_path()?)?;
             match ledger.get_last_audit_payload()? {
                 Some(json) => println!("{json}"),
-                None => println!("No payload has been transmitted yet. Run `agyfd sync --dry-run` to preview."),
+                None => println!(
+                    "No payload has been transmitted yet. Run `agyfd sync --dry-run` to preview."
+                ),
             }
         }
         Commands::Open { print_only } => {
@@ -268,10 +293,19 @@ fn main() -> Result<()> {
         Commands::Uninstall => {
             let _ = uninstall_hooks();
             let _ = uninstall_scheduler();
+            // Crontab backups may contain user commands/secrets; never leave them behind.
+            #[cfg(target_os = "linux")]
+            remove_crontab_backups();
             // AGYFD_STATE_DIR is user-overridable and may point at a directory containing other
             // data. Remove only the files agyfd itself created, never the whole directory tree.
             if let Ok(dir) = ClientConfig::state_dir() {
-                for name in ["config.json", "ledger.db", "ledger.db-wal", "ledger.db-shm", "sync.lock"] {
+                for name in [
+                    "config.json",
+                    "ledger.db",
+                    "ledger.db-wal",
+                    "ledger.db-shm",
+                    "sync.lock",
+                ] {
                     let _ = fs::remove_file(dir.join(name));
                 }
             }
@@ -285,8 +319,14 @@ fn main() -> Result<()> {
                 server,
                 admin_key,
             } => {
-                let client = reqwest::blocking::Client::new();
                 let url = format!("{}/api/v1/admin/invites", server.trim_end_matches('/'));
+                // Admin key + member email must never be replayed to a redirect target or sent
+                // over plaintext HTTP. Loopback HTTP stays allowed for local self-hosting.
+                require_https(&url)?;
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?;
                 let resp = client
                     .post(&url)
                     .header("X-Admin-Key", admin_key)
@@ -297,7 +337,11 @@ fn main() -> Result<()> {
                     }))
                     .send()?;
                 if !resp.status().is_success() {
-                    bail!("invite failed ({}): {}", resp.status(), resp.text().unwrap_or_default());
+                    bail!(
+                        "invite failed ({}): {}",
+                        resp.status(),
+                        resp.text().unwrap_or_default()
+                    );
                 }
                 let v: serde_json::Value = resp.json()?;
                 println!("{}", serde_json::to_string_pretty(&v)?);

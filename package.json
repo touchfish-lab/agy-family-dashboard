@@ -7,15 +7,19 @@
     "dev:node": "pnpm --filter @agyfd/server-node dev",
     "dev:web": "pnpm --filter @agyfd/web dev",
     "build": "pnpm --filter @agyfd/server-core build && pnpm --filter @agyfd/server-node build && pnpm --filter @agyfd/worker build && pnpm --filter @agyfd/web build",
-    "test": "pnpm --filter @agyfd/server-core test && pnpm --filter @agyfd/server-node test",
-    "typecheck": "pnpm --filter @agyfd/server-core build && pnpm -r typecheck"
+    "test": "pnpm --filter @agyfd/server-core build && pnpm --filter @agyfd/server-core test && pnpm --filter @agyfd/server-node test && pnpm --filter @agyfd/worker test && pnpm --filter @agyfd/web test",
+    "test:coverage": "node scripts/coverage-gate.mjs",
+    "typecheck": "pnpm --filter @agyfd/server-core build && pnpm -r typecheck",
+    "typecheck:test": "pnpm --filter @agyfd/server-core typecheck:test && pnpm --filter @agyfd/server-node typecheck:test"
   },
   "devDependencies": {
-    "typescript": "^5.8.2"
+    "typescript": "catalog:",
+    "wrangler": "^4.173.1"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
-      "esbuild"
+      "esbuild",
+      "workerd"
     ]
   }
 }

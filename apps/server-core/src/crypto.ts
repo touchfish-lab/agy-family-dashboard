@@ -58,20 +58,88 @@ interface AccessCertKey {
   use?: string;
 }
 
-let jwksCache: { fetchedAt: number; keys: AccessCertKey[] } | null = null;
+const JWKS_CACHE_TTL_MS = 300_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
+const JWKS_MAX_BODY_BYTES = 64 * 1024;
+const JWKS_MAX_KEYS = 32;
 
-async function loadAccessKeys(teamDomain: string): Promise<AccessCertKey[]> {
-  const now = Date.now();
-  if (jwksCache && now - jwksCache.fetchedAt < 300_000) return jwksCache.keys;
+type JwksCache = { fetchedAt: number; forceRefreshedAt: number; keys: AccessCertKey[] };
+let jwksCache: JwksCache | null = null;
+/** In-flight JWKS fetches keyed by team domain, so concurrent unknown-kid requests share one. */
+const jwksInflight = new Map<string, Promise<AccessCertKey[] | null>>();
+
+async function fetchAccessKeys(teamDomain: string): Promise<AccessCertKey[]> {
   const url = `https://${teamDomain}/cdn-cgi/access/certs`;
   const resp = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!resp.ok) throw new Error(`CF Access certs HTTP ${resp.status}`);
-  const body = (await resp.json()) as { keys?: AccessCertKey[] };
-  const keys = (body.keys ?? []).filter(
+  // Bound the response body while streaming, before JSON.parse, so a misbehaving JWKS
+  // endpoint cannot make us buffer an unbounded body.
+  const reader = resp.body?.getReader();
+  if (!reader) throw new Error('CF Access certs response had no body');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > JWKS_MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw new Error('CF Access certs response too large');
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const body = JSON.parse(new TextDecoder().decode(bytes)) as { keys?: AccessCertKey[] };
+  if (!Array.isArray(body.keys) || body.keys.length > JWKS_MAX_KEYS) {
+    throw new Error('CF Access certs contained too many keys');
+  }
+  const keys = body.keys.filter(
     (k) => k.kty === 'RSA' && k.alg === 'RS256' && k.kid && k.n && k.e,
   );
   if (keys.length === 0) throw new Error('CF Access certs contained no RS256 keys');
-  jwksCache = { fetchedAt: now, keys };
+  return keys;
+}
+
+/**
+ * Returns cached keys, de-duplicates concurrent refreshes, and KEEPS the previous keys when a
+ * refresh fails (an unknown kid is still rejected, but a transient JWKS outage no longer wipes
+ * the cache for every other user). `force` is rate-limited to at most one per 60s.
+ */
+async function loadAccessKeys(teamDomain: string, force = false): Promise<AccessCertKey[]> {
+  const now = Date.now();
+  const cached = jwksCache;
+  if (cached && now - cached.fetchedAt < JWKS_CACHE_TTL_MS) {
+    if (!force || now - cached.forceRefreshedAt < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+      return cached.keys;
+    }
+  }
+
+  const inflight = jwksInflight.get(teamDomain);
+  const promise: Promise<AccessCertKey[] | null> = inflight ?? (async () => {
+    try {
+      const keys = await fetchAccessKeys(teamDomain);
+      jwksCache = {
+        fetchedAt: Date.now(),
+        forceRefreshedAt: force ? Date.now() : (jwksCache?.forceRefreshedAt ?? 0),
+        keys,
+      };
+      return keys;
+    } catch {
+      // Keep old keys on failure so valid JWTs continue to verify.
+      return jwksCache?.keys ?? null;
+    } finally {
+      jwksInflight.delete(teamDomain);
+    }
+  })();
+  if (!inflight) jwksInflight.set(teamDomain, promise);
+
+  const keys = await promise;
+  if (!keys) throw new Error('CF Access certs unavailable');
   return keys;
 }
 
@@ -95,6 +163,8 @@ export async function verifyCfAccessJwt(
   teamDomain: string,
   audience: string,
 ): Promise<string | null> {
+  // Header missing/empty: skip the whole JWT path (and any outbound JWKS fetch) entirely.
+  if (!token || !teamDomain || !audience) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
@@ -121,9 +191,9 @@ export async function verifyCfAccessJwt(
     let keys = await loadAccessKeys(teamDomain);
     let key = keys.find((k) => k.kid === header.kid);
     if (!key) {
-      // Key rotation: force one refresh instead of trusting a stale cache.
-      jwksCache = null;
-      keys = await loadAccessKeys(teamDomain);
+      // Key rotation: one coalesced, 60s-cooldown refresh instead of trusting stale caches
+      // on every request with an unknown kid.
+      keys = await loadAccessKeys(teamDomain, true);
       key = keys.find((k) => k.kid === header.kid);
     }
     if (!key) return null;

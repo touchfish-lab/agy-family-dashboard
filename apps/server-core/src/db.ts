@@ -11,5 +11,4 @@ export interface SqlDriver {
   queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
   execute(sql: string, params?: unknown[]): Promise<{ changes: number }>;
   batch(statements: SqlStatement[]): Promise<void>;
-  exec(sql: string): Promise<void>;
 }

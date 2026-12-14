@@ -1,5 +1,10 @@
 import type { SqlDriver } from './db.js';
-import { LATEST_PRICING_JOIN_SQL } from './pricing.js';
+import {
+  HEAVY_MODELS,
+  LATEST_PRICING_JOIN_SQL,
+  OFFICIAL_QUOTA_POOLS,
+  WEIGHTED_USAGE_AGGREGATE_SQL,
+} from './pricing.js';
 import { checkAndSendGhostDropAlerts } from './alerts.js';
 
 export interface CalibrationRecommendation {
@@ -33,6 +38,154 @@ export interface GuardrailDecision {
 const GRACE_PERIOD_SECONDS = 1200; // 20 min finalization grace period before flagging ghost drops
 
 /**
+ * Bounded Lawson-Hanson active-set NNLS: minimize ||A*x - b||^2 subject to x >= 0.
+ * `A` is an m x n real matrix, `b` an m-vector; returns `{ x, converged }`.
+ * The active set has at most 2^n states and each Gauss elimination is O(n^3 + m*n^2),
+ * so `maxIter` bounds the work for adversarial/unidentified windows. `converged:false`
+ * means the caller must NOT turn the result into pricing recommendations.
+ *
+ * SPEC §5.2.2 uses this for multi-model mixed windows: columns are per-model weighted
+ * cost and the target is the observed pool drop, yielding non-negative relative multipliers.
+ */
+export function solveNnls(
+  A: number[][],
+  b: number[],
+  opts: { maxIter?: number; tol?: number } = {},
+): { x: number[]; converged: boolean } {
+  const m = A.length;
+  const n = A[0]?.length ?? 0;
+  const maxIter = opts.maxIter ?? 100 * n + 100;
+  const tol = opts.tol ?? 1e-10;
+  if (m === 0 || n === 0 || b.length !== m) return { x: Array(n).fill(0), converged: n === 0 };
+  if (
+    A.some((row) => row.length !== n || row.some((v) => !Number.isFinite(v))) ||
+    b.some((v) => !Number.isFinite(v))
+  ) {
+    return { x: Array(n).fill(0), converged: false };
+  }
+  // Column-major access keeps the normal equations and gradient cheap.
+  const cols = Array.from({ length: n }, (_, j) => A.map((row) => row[j]));
+  const x = Array<number>(n).fill(0);
+  const passive = new Set<number>();
+  const dot = (u: number[], v: number[]): number => {
+    let s = 0;
+    for (let i = 0; i < u.length; i++) s += u[i] * v[i];
+    return s;
+  };
+  const residual = (): number[] => {
+    const r = [...b];
+    for (let j = 0; j < n; j++) if (x[j] !== 0) for (let i = 0; i < m; i++) r[i] -= cols[j][i] * x[j];
+    return r;
+  };
+  /** Unconstrained least-squares solution on the passive set; null when rank-deficient. */
+  const solvePassive = (): number[] | null => {
+    const P = [...passive];
+    const k = P.length;
+    if (k === 0) return Array(n).fill(0);
+    const G = Array.from({ length: k }, () => Array<number>(k).fill(0));
+    const rhs = P.map((j) => dot(cols[j], b));
+    for (let a = 0; a < k; a++) {
+      for (let c = a; c < k; c++) {
+        const s = dot(cols[P[a]], cols[P[c]]);
+        G[a][c] = s;
+        G[c][a] = s;
+      }
+    }
+    // Gaussian elimination with partial pivoting.
+    for (let c = 0; c < k; c++) {
+      let piv = c;
+      for (let r = c + 1; r < k; r++) if (Math.abs(G[r][c]) > Math.abs(G[piv][c])) piv = r;
+      if (Math.abs(G[piv][c]) < 1e-12) return null;
+      if (piv !== c) {
+        [G[piv], G[c]] = [G[c], G[piv]];
+        [rhs[piv], rhs[c]] = [rhs[c], rhs[piv]];
+      }
+      for (let r = c + 1; r < k; r++) {
+        const f = G[r][c] / G[c][c];
+        for (let d = c; d < k; d++) G[r][d] -= f * G[c][d];
+        rhs[r] -= f * rhs[c];
+      }
+    }
+    const z = Array<number>(k).fill(0);
+    for (let r = k - 1; r >= 0; r--) {
+      let s = rhs[r];
+      for (let d = r + 1; d < k; d++) s -= G[r][d] * z[d];
+      z[r] = s / G[r][r];
+    }
+    const out = Array<number>(n).fill(0);
+    P.forEach((j, idx) => {
+      out[j] = z[idx];
+    });
+    return out;
+  };
+
+  let iterations = 0;
+  while (iterations < maxIter) {
+    iterations++;
+    const r = residual();
+    let jIn = -1;
+    let best = tol;
+    for (let j = 0; j < n; j++) {
+      if (passive.has(j)) continue;
+      const w = dot(cols[j], r);
+      if (w > best) {
+        best = w;
+        jIn = j;
+      }
+    }
+    if (jIn === -1) return { x, converged: true }; // KKT optimality
+    passive.add(jIn);
+    let settled = false;
+    while (iterations < maxIter) {
+      iterations++;
+      const s = solvePassive();
+      if (!s || s.some((v) => !Number.isFinite(v))) return { x, converged: false };
+      if ([...passive].every((j) => s[j] > 0)) {
+        for (let j = 0; j < n; j++) x[j] = s[j];
+        settled = true;
+        break;
+      }
+      // Move towards `s` until the first passive coefficient hits zero.
+      let alpha = Infinity;
+      let jOut = -1;
+      for (const j of passive) {
+        if (s[j] <= 0) {
+          const a = x[j] / (x[j] - s[j]);
+          if (a < alpha) {
+            alpha = a;
+            jOut = j;
+          }
+        }
+      }
+      if (jOut === -1 || !Number.isFinite(alpha)) return { x, converged: false };
+      for (let j = 0; j < n; j++) x[j] += alpha * (s[j] - x[j]);
+      passive.delete(jOut);
+      x[jOut] = 0;
+      for (const j of [...passive]) if (x[j] <= 0) passive.delete(j);
+    }
+    if (!settled) return { x, converged: false };
+  }
+  return { x, converged: false };
+}
+
+/** Dedupes overlapping calibration windows into non-overlapping independent ones (by 15m bucket). */
+export function countIndependentWindows(windows: Array<{ start: number; end: number }>): number {
+  const ordered = windows
+    .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start)
+    .map((w) => ({ start: Math.floor(w.start / 900), end: Math.ceil(w.end / 900) - 1 }))
+    .sort((a, b) => a.end - b.end || a.start - b.start);
+  let count = 0;
+  let lastEnd = -Infinity;
+  for (const w of ordered) {
+    if (w.start > lastEnd) {
+      count++;
+      lastEnd = w.end;
+    }
+  }
+  return count;
+}
+
+/**
  * Evaluates whether a newly arriving quota snapshot is an outlier compared against
  * other active family devices in the last 20 minutes (protects shared pool curves from
  * accidental unverified external accounts).
@@ -44,8 +197,11 @@ export async function detectQuotaOutlier(
   sourceDeviceId: string,
   capturedAt: number,
 ): Promise<boolean> {
-  const recent = await db.query<{ remaining_fraction: number }>(
-    `SELECT remaining_fraction
+  const recent = await db.query<{
+    remaining_fraction: number;
+    source_device_id: string;
+  }>(
+    `SELECT remaining_fraction, source_device_id
      FROM quota_snapshots
      WHERE pool_id = ?
        AND source_device_id != ?
@@ -57,7 +213,14 @@ export async function detectQuotaOutlier(
     [poolId, sourceDeviceId, capturedAt - 1200],
   );
 
-  if (recent.length < 2) return false;
+  /**
+   * >= 2 snapshots from >= 2 distinct other devices (SPEC §5.2.2). Counting distinct
+   * devices makes one device spamming snapshots unable to manufacture a fake consensus.
+   * Bootstrapping caveat: a lone device can flag nothing at all, so outlier detection is
+   * deliberately conservative when only one other device is present.
+   */
+  const distinctDevices = new Set(recent.map((r) => r.source_device_id));
+  if (recent.length < 2 || distinctDevices.size < 2) return false;
   const sorted = recent.map((r) => r.remaining_fraction).sort((a, b) => a - b);
   const medianVal = sorted[Math.floor(sorted.length / 2)];
   return Math.abs(remainingFraction - medianVal) > 0.35;
@@ -99,11 +262,11 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
   for (const ev of openGhosts) {
     const poolFamily = ev.pool_id.startsWith('claude') ? 'claude' : 'gemini';
     const row = await db.queryOne<{ total_cost: number }>(
-      `SELECT COALESCE(SUM(u.computed_cost_micro_usd), 0) AS total_cost
+      `SELECT COALESCE(TOTAL(u.computed_cost_micro_usd), 0) AS total_cost
        FROM usage_buckets_15m u
        ${LATEST_PRICING_JOIN_SQL}
        WHERE u.bucket_15m >= ? AND u.bucket_15m <= ?
-         AND COALESCE(p.pool_id, 'gemini') = ?`,
+         AND p.pool_id = ?`,
       [ev.window_start - 900, ev.window_end + 900, poolFamily],
     );
     if ((row?.total_cost ?? 0) > 0) {
@@ -114,9 +277,12 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
     }
   }
 
-  // 2. Analyze weekly pools (immune to 5h rolling window expiration drift)
-  const pools = ['gemini_weekly', 'claude_weekly'];
+  // 2. Analyze all four official pools. Weekly pools are immune to 5h rolling window
+  // expiration drift; 5h pools are usable within a reset cycle only (see below).
+  const pools: readonly string[] = OFFICIAL_QUOTA_POOLS;
   const recommendations: CalibrationRecommendation[] = [];
+  /** Per member/pool independent anomalous window streaks that still justify an open event. */
+  const validRateWindows = new Set<string>();
 
   for (const poolId of pools) {
     const poolFamily = poolId.startsWith('claude') ? 'claude' : 'gemini';
@@ -147,6 +313,11 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
 
     const modelSamples = new Map<string, number[]>(); // model_id -> array of drop_per_usd
     const memberRates = new Map<string, number[]>(); // member_id -> array of drop_per_weighted_usd
+    /** Non-overlapping independent windows per member, used by `rate.underreport`. */
+    const memberWindows = new Map<string, Array<{ start: number; end: number; anomalous: boolean }>>();
+    /** NNLS design rows: per-window per-model weighted cost vs observed pool drop. */
+    const designRows: Array<{ costs: number[]; drop: number }> = [];
+    const nnlsModels: string[] = [];
 
     let anchor = snaps[0];
     let prevSnap = snaps[0];
@@ -154,8 +325,14 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
 
     for (let i = 1; i < snaps.length; i++) {
       const cur = snaps[i];
-      // Reset detected if fraction jumped upward
-      if (cur.remaining_fraction > prevSnap.remaining_fraction + 0.02) {
+      // Reset detected if fraction jumped upward, or a 5h pool crossed its reset boundary.
+      // A 5h quota reset is a discontinuity of the *pool*, not consumption by the family.
+      if (
+        cur.remaining_fraction > prevSnap.remaining_fraction + 0.02 ||
+        (poolId.endsWith('_5h') &&
+          anchor.reset_at !== null &&
+          cur.captured_at > anchor.reset_at)
+      ) {
         anchor = cur;
         prevSnap = cur;
         stepJumpsInWindow = 0;
@@ -182,16 +359,16 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
         member_id: string;
         model_id: string;
         cost_micro_usd: number;
-        weight: number;
+        weighted_cost_micro_usd: number;
       }>(
         `SELECT d.member_id, u.model_id,
-                SUM(u.computed_cost_micro_usd) AS cost_micro_usd,
-                COALESCE(p.pool_weight_multiplier, 1.0) AS weight
+                TOTAL(u.computed_cost_micro_usd) AS cost_micro_usd,
+                SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)) AS weighted_cost_micro_usd
          FROM usage_buckets_15m u
          JOIN devices d ON d.id = u.device_id
          ${LATEST_PRICING_JOIN_SQL}
          WHERE u.bucket_15m >= ? AND u.bucket_15m <= ?
-           AND COALESCE(p.pool_id, 'gemini') = ?
+           AND p.pool_id = ?
          GROUP BY d.member_id, u.model_id`,
         [wStart, wEnd, poolFamily],
       );
@@ -241,20 +418,47 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
         continue;
       }
 
+      // NNLS design row for multi-model mixed windows (SPEC §5.2.2). Columns are each
+      // model's weighted cost in USD; the target is the observed pool drop fraction.
+      // Only single-member windows with >= 2 distinct models are usable: multi-member windows
+      // cannot attribute the drop to a per-model multiplier with a trustworthy design row.
+      const singleMemberWindow =
+        new Set(usage.map((u) => u.member_id)).size === 1 &&
+        new Set(usage.map((u) => u.model_id)).size >= 2;
+      if (totalCostUsd >= 0.5 && readyForCalibration && singleMemberWindow) {
+        const modelsInWindow = [...new Set(usage.map((u) => u.model_id))];
+        const weightedCosts = new Map<string, number>();
+        for (const r of usage) {
+          const v = Number(r.weighted_cost_micro_usd) / 1_000_000;
+          if (Number.isFinite(v) && v > 0) {
+            weightedCosts.set(r.model_id, (weightedCosts.get(r.model_id) ?? 0) + v);
+          }
+        }
+        for (const mid of modelsInWindow) if (!nnlsModels.includes(mid)) nnlsModels.push(mid);
+        // Columns may grow as new models appear; rebuild previous rows lazily below.
+        designRows.push({ costs: [], drop: deltaQ });
+        designRows[designRows.length - 1].costs = nnlsModels.map((mid) => weightedCosts.get(mid) ?? 0);
+        // Rows added before a new column was discovered need a trailing zero.
+        for (const row of designRows) {
+          while (row.costs.length < nnlsModels.length) row.costs.push(0);
+        }
+      }
+
       if (totalCostUsd >= 0.5) {
         const distinctMembers = new Set(usage.map((u) => u.member_id));
         const distinctModels = new Set(usage.map((u) => u.model_id));
 
         if (distinctMembers.size === 1) {
           const memberId = [...distinctMembers][0];
-          const weightedUsd = usage.reduce(
-            (acc, r) => acc + (r.cost_micro_usd / 1_000_000) * r.weight,
-            0,
-          );
+          const weightedUsd = usage.reduce((acc, r) => acc + r.weighted_cost_micro_usd / 1_000_000, 0);
           if (weightedUsd > 0) {
             const arr = memberRates.get(memberId) ?? [];
             arr.push(deltaQ / weightedUsd);
             memberRates.set(memberId, arr);
+            const windows = memberWindows.get(memberId) ?? [];
+            // Anomaly is marked later once the group median is known.
+            windows.push({ start: wStart, end: wEnd, anomalous: false });
+            memberWindows.set(memberId, windows);
           }
 
           if (distinctModels.size === 1) {
@@ -296,40 +500,108 @@ export async function runCalibrationAndAudit(db: SqlDriver): Promise<{
       }
     }
 
-    // Require >= 3 anomalous windows before flagging rate.underreport
+    // SPEC §5.2.2 NNLS multi-model calibration. Solve once per pool family with a
+    // strictly bounded active-set solver; only converged, finite, non-negative solutions
+    // become relative multiplier recommendations. Rank-deficient / unidentified designs
+    // are ignored instead of producing a bogus rule.
+    const nnlsResult = solveNnls(
+      designRows.map((r) => r.costs),
+      designRows.map((r) => r.drop),
+    );
+    if (
+      nnlsResult.converged &&
+      designRows.length >= Math.max(2, nnlsModels.length) &&
+      nnlsModels.length >= 2
+    ) {
+      const positive = nnlsResult.x.filter((v) => Number.isFinite(v) && v > 0);
+      if (positive.length >= 2) {
+        const smallest = Math.min(...positive);
+        for (let j = 0; j < nnlsModels.length; j++) {
+          const modelId = nnlsModels[j];
+          const coef = nnlsResult.x[j];
+          if (!Number.isFinite(coef) || coef <= 0) continue;
+          // The cross-interval single-user/single-model median has higher confidence.
+          if (allMedians.some((m) => m.model_id === modelId)) continue;
+          const rule = await db.queryOne<{ pool_weight_multiplier: number }>(
+            `SELECT pool_weight_multiplier FROM pricing_rules WHERE model_id = ? ORDER BY effective_from DESC LIMIT 1`,
+            [modelId],
+          );
+          recommendations.push({
+            model_id: modelId,
+            pool_id: poolFamily,
+            current_multiplier: rule?.pool_weight_multiplier ?? 1.0,
+            suggested_multiplier: Number((coef / smallest).toFixed(2)),
+            sample_count: designRows.length,
+            estimated_pool_usd: smallest > 0 ? Math.round(1 / smallest) : 0,
+          });
+        }
+      }
+    }
+
+    // Require >= 3 consecutive INDEPENDENT anomalous windows before flagging rate.underreport.
+    // Each window must not overlap the previous one (deduped by 15m bucket), and the anomalous
+    // streak must remain unbroken across those windows.
     const groupRates = [...memberRates.values()].flat();
     if (groupRates.length >= 4) {
       const groupMedian = median(groupRates);
       for (const [memberId, rates] of memberRates.entries()) {
+        // Pair each rate with its independent window (same insertion order) so overlapping
+        // repeats of one coarse jump cannot be counted as independent evidence.
+        const windows = memberWindows.get(memberId) ?? [];
+        windows.forEach((w, idx) => {
+          w.anomalous = rates[idx] > groupMedian * 2.5;
+        });
+        const anomalousWindows = countIndependentWindows(
+          windows.filter((w) => w.anomalous).map((w) => ({ start: w.start, end: w.end })),
+        );
+        // SPEC §5.2.2: >= 3 INDEPENDENT (non-overlapping, deduped by 15m bucket)
+        // anomalous windows. Overlapping repeats of the same coarse 20% jump do not count.
+        if (anomalousWindows < 3) continue;
+        validRateWindows.add(`${memberId}|${poolId}`);
         const anomalous = rates.filter((r) => r > groupMedian * 2.5);
-        if (anomalous.length >= 3) {
-          const exists = await db.queryOne<{ id: number }>(
-            `SELECT id FROM audit_events
-             WHERE event_type = 'rate.underreport' AND member_id = ? AND pool_id = ? AND created_at >= ?`,
-            [memberId, poolId, now - 86400],
+        const exists = await db.queryOne<{ id: number }>(
+          `SELECT id FROM audit_events
+           WHERE event_type = 'rate.underreport' AND member_id = ? AND pool_id = ? AND created_at >= ?`,
+          [memberId, poolId, now - 86400],
+        );
+        if (!exists) {
+          await db.execute(
+            `INSERT INTO audit_events (
+              event_type, severity, member_id, pool_id,
+              summary, details_json, status, created_at
+            ) VALUES ('rate.underreport', 'high', ?, ?, ?, ?, 'open', ?)`,
+            [
+              memberId,
+              poolId,
+              `单人窗口掉池率连续 ${anomalousWindows} 个独立窗口高于组内中位数 2.5x`,
+              JSON.stringify({
+                member_median: Number(median(rates).toFixed(6)),
+                group_median: Number(groupMedian.toFixed(6)),
+                anomalous_windows: anomalousWindows,
+                sampled_windows: anomalous.length,
+              }),
+              now,
+            ],
           );
-          if (!exists) {
-            await db.execute(
-              `INSERT INTO audit_events (
-                event_type, severity, member_id, pool_id,
-                summary, details_json, status, created_at
-              ) VALUES ('rate.underreport', 'high', ?, ?, ?, ?, 'open', ?)`,
-              [
-                memberId,
-                poolId,
-                `单人窗口掉池率连续 ${anomalous.length} 次高于组内中位数 2.5x`,
-                JSON.stringify({
-                  member_median: Number(median(rates).toFixed(6)),
-                  group_median: Number(groupMedian.toFixed(6)),
-                  anomalous_windows: anomalous.length,
-                }),
-                now,
-              ],
-            );
-            newAuditEvents++;
-          }
+          newAuditEvents++;
         }
       }
+    }
+  }
+
+  // Withdraw a previously open rate.underreport event when delayed backfill has made the
+  // independent anomalous window streak disappear (SPEC §5.2.2 自动复核撤回).
+  const openRates = await db.query<{ id: number; member_id: string; pool_id: string }>(
+    `SELECT id, member_id, pool_id FROM audit_events
+     WHERE event_type = 'rate.underreport' AND status = 'open' AND created_at >= ?`,
+    [since],
+  );
+  for (const ev of openRates) {
+    if (!validRateWindows.has(`${ev.member_id}|${ev.pool_id}`)) {
+      await db.execute(`UPDATE audit_events SET status = 'resolved_by_backfill' WHERE id = ?`, [
+        ev.id,
+      ]);
+      resolvedByBackfill++;
     }
   }
 
@@ -474,8 +746,8 @@ export async function evaluateMemberGuardrail(
   const since7d = now - 7 * 86400;
   const totals = await db.query<{ member_id: string; pool_family: string; weighted_cost: number }>(
     `SELECT d.member_id,
-            COALESCE(p.pool_id, 'gemini') AS pool_family,
-            SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)) AS weighted_cost
+            p.pool_id AS pool_family,
+            ${WEIGHTED_USAGE_AGGREGATE_SQL} AS weighted_cost
      FROM usage_buckets_15m u
      JOIN devices d ON d.id = u.device_id
      ${LATEST_PRICING_JOIN_SQL}
@@ -566,13 +838,7 @@ export async function evaluateMemberGuardrail(
     pool_remaining_pct: Number(worstPoolRemPct.toFixed(2)),
     reset_at: worstReset,
     message: worstMessage,
-    heavy_models: [
-      'claude-opus-4-6-thinking',
-      'claude-opus-5-5',
-      'gemini-4-neon',
-      'gemini-4-argon',
-      'gemini-3-1-pro-high',
-    ],
+    heavy_models: [...HEAVY_MODELS],
     updated_at: now,
   };
 }

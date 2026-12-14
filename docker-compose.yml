@@ -1,18 +1,20 @@
 services:
   agy-family-dashboard:
+    # Single production image definition: built by Dockerfile, pushed by the CI docker-image
+    # job, and pinned by digest on the VPS. `image` is the deployment source of truth.
     image: ghcr.io/touchfish-lab/agy-family-dashboard:latest
-    build: .
     container_name: agy-family-dashboard
     restart: unless-stopped
     mem_limit: 384m
     memswap_limit: 512m
     ports:
       - "127.0.0.1:8787:8787"
+    env_file:
+      - .env
     environment:
       HOST: "0.0.0.0"
       PORT: "8787"
       AGYFD_DB_PATH: "/data/agyfd.db"
-      AGYFD_ADMIN_KEY: "${AGYFD_ADMIN_KEY:?Please set AGYFD_ADMIN_KEY in .env}"
-      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:8787}"
+      AGYFD_BUILD_VERSION: "${AGYFD_BUILD_VERSION:-0.1.0}"
     volumes:
       - ./data:/data

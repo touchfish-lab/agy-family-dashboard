@@ -1,20 +1,30 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import * as echarts from 'echarts';
+import { BarChart } from 'echarts/charts';
+import {
+  GridComponent,
+  LegendComponent,
+  TooltipComponent,
+} from 'echarts/components';
+import type { EChartsCoreOption } from 'echarts/core';
+import { init, use } from 'echarts/core';
+import { CanvasRenderer } from 'echarts/renderers';
+
+use([BarChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 
 const props = defineProps<{
-  option: echarts.EChartsOption;
+  option: EChartsCoreOption;
   theme?: 'light' | 'dark';
 }>();
 
 const el = ref<HTMLDivElement | null>(null);
-let chart: echarts.ECharts | null = null;
+let chart: ReturnType<typeof init> | null = null;
 let observer: ResizeObserver | null = null;
 
 function initChart() {
   if (!el.value) return;
   if (chart) chart.dispose();
-  chart = echarts.init(el.value, props.theme === 'dark' ? 'dark' : undefined);
+  chart = init(el.value, props.theme === 'dark' ? 'dark' : undefined);
   chart.setOption({ backgroundColor: 'transparent', ...props.option });
 }
 

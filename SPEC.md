@@ -27,7 +27,7 @@ Google AI Pro / Ultra 家庭组（最多 6 人）共享 Antigravity（AGY）5 �
 
 1. **绝不触碰请求链路与凭证转发**：100% 旁路只读采集，不拦截代理 API 请求、不修改官方签名二进制、绝不读取或上传 Google OAuth Refresh/Access Token。
 2. **严格白名单出境**：离开采集机的字段仅限设备认证令牌、设备专属 HMAC 匿名会话里程数、UTC 15 分钟桶时间戳、归一化模型 ID、上下文阶梯标识 (`standard` | `gt200k`)、五类纯数值 Token 与轮次计数、账号归属状态与置信度、四档官方共享池剩余比例/禁用态/重置时间，以及解析器健康度计数（零 Prompt、零代码、零工作区路径、零明文邮箱）。
-3. **随时可自证**：客户端内置 `agyfd audit`（与 `/afd audit`）打印最近一次实际发出的 JSON 载荷；CI 内置覆盖序列化、本地离线队列与错误日志的 Canary 隐私阻断测试。
+3. **随时可自证**：客户端内置 `agyfd audit`（与 `/afd audit`）打印最近一次实际发出的 JSON 载荷；生产出境路径使用 `sanitize_outbound_payload` 白名单净化，并由 Rust 单测覆盖隐私字段。CI 目前**没有**独立的 Canary 隐私阻断测试矩阵，也不覆盖本地离线队列与错误日志序列化通道——见 §6「已实现/未实现范围」。
 
 ---
 
@@ -52,7 +52,7 @@ flowchart LR
     subgraph Cloud["私有汇总后端 (Cloudflare Workers + D1 或 Docker Node SQLite)"]
         API["Hono API (白名单校验 / 版本门禁 426 / 统一计价)"]
         CAL["校准与审计引擎 (跨跳变区间拟合 / 宽限期幽灵归因)"]
-        WEB["Vue 3 + ECharts 六页响应式看板"]
+        WEB["Vue 3 + ECharts 七页（7 个 Tab）响应式看板"]
         ALERT["告警推送 (飞书 / 企微 / 钉钉 / TG / Discord)"]
     end
 
@@ -80,16 +80,16 @@ agy-family-dashboard/
 ├── Dockerfile                      # 自托管多阶段构建镜像 (linux/amd64, linux/arm64)
 ├── docker-compose.yml              # VPS 一键部署编排
 ├── crates/
-│   ├── agyfd-core/                 # 纯 Rust 核心库：多目录发现、WAL 副本安全只读、Protobuf 解码、本地账本、Canary 测试
+│   ├── agyfd-core/                 # 纯 Rust 核心库：多目录发现、WAL 副本安全只读、Protobuf 解码、本地账本、出境白名单测试
 │   └── agyfd-cli/                  # agyfd CLI：入组、单实例锁、Hook 处理、配额探测、定时任务注册、离线同步
 ├── apps/
 │   ├── server-core/                # TypeScript 共享后端：统一异步 Repo 抽象、Hono API、服务端计价、校准与审计、Webhook
 │   ├── worker/                     # Cloudflare Workers + D1 + Cron Triggers 适配入口
 │   ├── server-node/                # Node.js >= 22.13 内置 node:sqlite 自托管服务端入口
-│   └── web/                        # Vue 3 + TypeScript + ECharts 六页仪表盘 (明暗主题、中英双语、Demo 模式)
-├── skills/
-│   └── agy-family-dashboard/       # 标准 Agent Skill (SKILL.md)
-└── fixtures/                       # 合成 Protobuf / SQLite 测试样本与隐私 Canary 用例
+│   └── web/                        # Vue 3 + TypeScript + ECharts 七页（7 个 Tab）仪表盘 (明暗主题、中英双语)
+└── skills/                         # 标准 Agent Skill (见 skills/agy-family-dashboard/SKILL.md)
+
+注：`fixtures/` 目录未落地，合成 Protobuf / SQLite 测试样本内嵌于 Rust 单测。
 ```
 
 ---
@@ -194,7 +194,7 @@ agy-family-dashboard/
 - `apps/worker`：Cloudflare Workers + D1（批量写入使用 `db.batch()`）+ Cron Triggers
 - `apps/server-node`：Node.js `>= 22.13` 内置 `node:sqlite`（同步包装为异步 `StorageAdapter`，开启 WAL + `busy_timeout`）
 
-### 5.1 核心表结构（11 张表）
+### 5.1 核心表结构（16 张表）
 
 1. `members`：家庭成员、`email_hmac`、角色、公平份额、硬上限、状态。
 2. `devices`：成员名下多设备（含 SSH Host）、`token_sha256`、`client_version`、`account_mode`、`hooks_active`、`parse_error_count`、心跳与待下发指令。
@@ -221,8 +221,26 @@ agy-family-dashboard/
 
 ## 6. 交付与验证策略
 
-- **Phase 1（本次仓库落地即交付完整可运行版本）**：
-  - `crates/agyfd-core` + `crates/agyfd-cli` 完整实现、真实 Antigravity Protobuf/WAL 单元与 Canary 隐私测试全部通过。
-  - `apps/server-core` + `apps/worker` (CF D1) + `apps/server-node` (`node:sqlite`) 完整 API、校准与审计引擎、Webhook 推送与完整集成测试。
-  - `apps/web` Vue 3 + TypeScript + ECharts 六页响应式看板（含 `?demo=1` 合成数据演示、明暗主题、中英双语）。
-  - `Dockerfile`、`docker-compose.yml`、`wrangler.example.jsonc`、GitHub Actions 跨平台发布流水线、`skills/agy-family-dashboard/SKILL.md` 及安装脚本。
+- **Phase 1（当前仓库状态）**：
+  - `crates/agyfd-core` + `crates/agyfd-cli` 实现完成；合成 Protobuf 线格式与 SQLite/WAL 相关 Rust 单测通过（29 个 `#[test]`：18 `agyfd-cli` + 11 `agyfd-core`）；不宣称覆盖真实 Antigravity 全量协议分支或完整 Canary 隐私矩阵。
+  - `apps/server-core` + `apps/worker` (CF D1) + `apps/server-node` (`node:sqlite`) 的 API、校准/审计引擎、Webhook 推送已实现；TypeScript 测试覆盖 server-core（计价/迁移/SSRF/校准/NNLS/独立窗口）、server-node（加固/端到端/告警 PATCH 集成）、worker（fake-D1 入口）与 web（api.ts、一次性密钥 TTL），并由 `pnpm test:coverage` / `pnpm typecheck:test` 把覆盖率与测试文件类型检查纳入 CI，**不是**逐路由的完整集成测试矩阵。
+  - `apps/web` Vue 3 + TypeScript + ECharts 七页（7 个 Tab）响应式看板（明暗主题、中英双语）；无 `?demo=1` 演示模式，所有看板视图均要求认证。
+  - `Dockerfile`、`.dockerignore`、`docker-compose.yml`、`wrangler.example.jsonc`、GitHub Actions 跨平台发布流水线、`skills/agy-family-dashboard/SKILL.md` 及安装脚本。
+
+### 已实现 / 未实现范围
+
+| 能力 | 状态 |
+| :--- | :--- |
+| 15m 桶 / 上下文阶梯上报、服务端版本化计价、`unpriced` 重算、精确 `acknowledged_buckets` 确认 | 已实现 |
+| CF Access JWT (JWKS RS256) 校验、会话撤销感知、CSRF Origin 校验、限流与请求体上限、出境白名单净化 | 已实现 |
+| 四个官方共享池快照、guardrail 三级软锁、告警 webhook 官方域名白名单 | 已实现 |
+| 告警 webhook 官方域名白名单、`PATCH /api/v1/admin/alerts/:id` 通道重配置（允许字段白名单 + 按已存 provider 重校验 URL）、一次性邀请码 DOM 限时清理 | 已实现 |
+| `?demo=1` 合成数据演示模式 | **未实现**（已移除）；不提供未经认证的 admin 视图 |
+| 每路由集成测试矩阵、完整 Canary 隐私阻断矩阵 | **未实现**（当前为核心路由集成 + 关键单测 + 覆盖率门禁） |
+| Node 内置 runner 的 web/worker 单测（含 `ephemeral.test.ts`）、覆盖率门禁、测试文件类型检查、`wrangler deploy --dry-run` | **已实现** |
+| 有界 Lawson–Hanson NNLS 单人多模型校准（收敛设计的相对倍率建议）、四个官方池按 5h reset 边界分析、≥3 个独立窗口的 `rate.underreport` 判定 + 延迟补传自动撤回、`PATCH /api/v1/admin/alerts/:id` 集成用例 | **已实现**（NNLS / 独立窗口 / 告警 PATCH 均有单测或集成测试覆盖） |
+| 多成员混合窗口的共享池跳变归因与滑动中位数高精度浮点校准（§5.2.2 全量） | **未实现**（范围决策：需先决定成员间分摊口径及 schema/报告变更） |
+| 完整可恢复备份（16 张表 + 分页/流式导出 + `family_salt`） | **未实现**；`GET /api/v1/admin/backup` 是部分**诊断快照**，仅导出 members、pricing_rules、最多 5000 条 usage_buckets_15m 与不含 `family_salt` 的 settings，不可用于完整恢复 |
+| `i18n` 全部字面量覆盖（英文模式为 partial）、备份恢复流程、`App.vue` 单文件拆分 | **未实现**（范围决策）；ECharts 懒加载与 a11y 标记已实现 |
+
+> 未实现项的逐条来源与优先级见 [REVIEW.md](./REVIEW.md) 的状态化 backlog。
