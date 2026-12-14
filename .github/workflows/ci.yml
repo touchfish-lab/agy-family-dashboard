@@ -28,10 +28,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
-      - name: Check Windows-only Job Object code (GNU + shipped MSVC target)
+      - name: Check Windows-only Job Object code (shipped MSVC target)
         run: |
-          rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc
-          cargo check --locked --target x86_64-pc-windows-gnu -p agyfd-cli
+          # Only the MSVC target is shipped. The GNU target needs a MinGW C toolchain for
+          # ring's build script (x86_64-w64-mingw32-gcc), which ubuntu-latest lacks.
+          rustup target add x86_64-pc-windows-msvc
           cargo check --locked --target x86_64-pc-windows-msvc -p agyfd-cli
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -31,7 +31,7 @@
 | FIXED | `crates/agyfd-cli/src/sync.rs` / `crates/agyfd-core/src/ledger.rs` | 队列策略 48 次 / 7d TTL / 50 行 + `queue_discarded_count`（`agyfd status` 展示），CLI 对 24h 以上 `sent_at` 快照丢弃；`SyncError::Protocol` + `classify_success_body` 使 200 非 JSON/非对象/未知形状成为永久错误；`discover_conversation_dbs_outcome.errors` 计入 `parser_health.parse_error_count`。单测覆盖分类、队列过期与发现错误。 |
 | FIXED | `crates/agyfd-core/src/protobuf.rs` / `scanner.rs` | `ProtoError` 显式变体、10 字节 varint / 4096 字段 / 4096 packed varint / 4 层深度上限、全链路 `?` 传播；时间戳恢复链不再用最新 step 时间兜底；`optional_drift_count` 让损坏的 timing/kv 兄弟字段计入 `parse_errors` 但**不丢** `usage_stats` 的可计费 Token（单测验证）。`mtime_ns` 时钟错误不再退化为 0，`read_dir` 错误上抛，`immutable=1` / WAL-copy 分支有针对性单测。 |
 | FIXED | `apps/server-core/src/app.ts` / `apps/web/src/App.vue` / `apps/server-node/src/hardening.test.ts` | PATCH 可在看板内联编辑（不发送不可变字段），POST 的 `low_quota_threshold_pct` 也做整数钳制；`hardening.test.ts` 新增 5 个 PATCH 集成用例：白名单字段 + 钳制/不可变性、SSRF/lookalike/跨 provider URL、坏类型/未知 id、admin key + CSRF Origin、库中旧 URL 规范化与拒绝「洗白」，并用 `SELECT *` 复核。 |
-| FIXED | `.github/workflows/ci.yml` | Windows 检查同时覆盖 `x86_64-pc-windows-gnu` 与发布实际使用的 `x86_64-pc-windows-msvc`。 |
+| FIXED | `.github/workflows/ci.yml` | Windows 检查覆盖发布实际使用的 `x86_64-pc-windows-msvc`；GNU 目标因 `ring` 需要 MinGW C 工具链而未纳入。 |
 
 ## 未完成 Backlog
 
