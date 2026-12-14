@@ -162,8 +162,11 @@ fn classify_crontab_output(output: &Output) -> CrontabRead {
 
 #[cfg(target_os = "linux")]
 fn is_no_crontab_message(s: &str) -> bool {
+    // Only the exact single-line message cron prints when the user has no crontab.
+    // A substring match would misclassify "no crontab for alice\nextra error" as
+    // empty and could wipe the user's real crontab on a read failure.
     let lower = s.trim().to_ascii_lowercase();
-    lower.starts_with("no crontab for ") || lower.contains("no crontab for ")
+    lower.starts_with("no crontab for ") && !lower.contains('\n')
 }
 
 #[cfg(target_os = "linux")]
