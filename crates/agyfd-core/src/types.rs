@@ -185,7 +185,9 @@ pub fn sanitize_outbound_payload(payload: &mut SyncPayload) {
     for o in &mut payload.session_odometers {
         o.session_hmac = crate::privacy::sanitize_outbound_id(&o.session_hmac, 128);
     }
-    payload.session_odometers.retain(|o| !o.session_hmac.is_empty());
+    payload
+        .session_odometers
+        .retain(|o| !o.session_hmac.is_empty());
     for q in &mut payload.quota_snapshots {
         q.pool_id = crate::privacy::sanitize_outbound_id(&q.pool_id, 64);
         q.source = crate::privacy::sanitize_outbound_id(&q.source, 32);
@@ -194,7 +196,10 @@ pub fn sanitize_outbound_payload(payload: &mut SyncPayload) {
     for m in &mut payload.parser_health.unknown_models {
         *m = crate::privacy::sanitize_outbound_id(m, 128);
     }
-    payload.parser_health.unknown_models.retain(|m| !m.is_empty());
+    payload
+        .parser_health
+        .unknown_models
+        .retain(|m| !m.is_empty());
     payload.parser_health.unknown_models.truncate(50);
     payload.platform = crate::privacy::sanitize_outbound_id(&payload.platform, 32);
     payload.client_version = crate::privacy::sanitize_outbound_id(&payload.client_version, 64);

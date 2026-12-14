@@ -4,6 +4,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>agy-family-dashboard — Antigravity 家庭组配额与账单看板</title>
+    <script>
+      // Apply persisted preferences before the first paint (and before Vue/ECharts load).
+      (function () {
+        try {
+          var theme = localStorage.getItem('agyfd_theme');
+          if (theme !== 'light' && theme !== 'dark') {
+            theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          document.documentElement.setAttribute('data-theme', theme);
+          document.documentElement.lang = localStorage.getItem('agyfd_lang') === 'en' ? 'en' : 'zh-CN';
+        } catch (_) {
+          // localStorage unavailable (private mode): fall back to the CSS default.
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

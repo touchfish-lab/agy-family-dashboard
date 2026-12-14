@@ -4,19 +4,34 @@ set -eu
 REPO="touchfish-lab/agy-family-dashboard"
 INSTALL_DIR="${AGYFD_INSTALL_DIR:-$HOME/.local/bin}"
 JOIN_URI=""
+# Pin a complete release with AGYFD_VERSION=vX.Y.Z if `latest` is ever partially uploaded.
+RELEASE_TAG="${AGYFD_VERSION:-latest}"
+usage() {
+  echo "Usage: install.sh [--join <agyfd://join?...>]" >&2
+  echo "  --join   optional one-time join URI passed to 'agyfd join' after install" >&2
+  echo "  AGYFD_INSTALL_DIR   install directory (default \$HOME/.local/bin)" >&2
+  echo "  AGYFD_VERSION       release tag to install (e.g. v0.1.0); default latest" >&2
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --join)
       if [ "$#" -lt 2 ]; then
         echo "Missing value for --join" >&2
-        exit 1
+        usage
+        exit 2
       fi
       JOIN_URI="$2"
       shift 2
       ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
     *)
-      shift
+      echo "Unknown option: $1" >&2
+      usage
+      exit 2
       ;;
   esac
 done
@@ -38,7 +53,16 @@ mkdir -p "$INSTALL_DIR"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-BASE_URL="https://github.com/$REPO/releases/latest/download"
+# Reject a tag that is not a plain vX.Y.Z-ish string (never interpolate into a URL).
+case "$RELEASE_TAG" in
+  latest) BASE_URL="https://github.com/$REPO/releases/latest/download" ;;
+  v*)
+    case "$RELEASE_TAG" in
+      *[!A-Za-z0-9._-]*|'') echo "AGYFD_VERSION is not a valid release tag" >&2; exit 2 ;;
+    esac
+    BASE_URL="https://github.com/$REPO/releases/download/$RELEASE_TAG" ;;
+  *) echo "AGYFD_VERSION must be a release tag like v0.1.0 (or unset for latest)" >&2; exit 2 ;;
+esac
 URL="$BASE_URL/$TARGET"
 SHA_URL="$BASE_URL/$TARGET.sha256"
 

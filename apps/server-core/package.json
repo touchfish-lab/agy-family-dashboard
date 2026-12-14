@@ -13,13 +13,14 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --test src/*.test.ts"
+    "test": "node --experimental-strip-types --test src/*.test.ts",
+    "typecheck:test": "tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "hono": "^4.7.4"
+    "hono": "catalog:"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10",
-    "typescript": "^5.8.2"
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
   }
 }

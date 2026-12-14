@@ -2,9 +2,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rand::Rng;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::privacy::compute_session_hmac;
 use crate::scanner::{DbScanResult, FileFingerprint};
@@ -17,7 +17,68 @@ pub struct LocalLedger {
     conn: Connection,
 }
 
+/// Upper bound for any token count stored in SQLite and sent to the server. Keeps `TOTAL()`/`SUM()`
+/// aggregates (and `as i64` casts) far away from i64 overflow.
+const MAX_TOKEN_COUNT: u64 = 1_000_000_000;
+
+/// Offline queue retention policy. Queued rows only carry transient quota snapshots (dirty
+/// buckets stay in `dirty_buckets` until acknowledged), so dropping a stale row loses no
+/// billable usage while preventing indefinite retries / unbounded disk growth.
+/// 48 attempts at the 30m backoff ceiling spans ~24h; the ledger's hard wall-clock expiry is
+/// deliberately longer than the CLI's 24h `queue_drop_reason` (which uses the payload's own
+/// `sent_at`) so the CLI's stricter, content-aware policy always wins first. 7d covers clock
+/// jumps and outages without ever keeping a payload forever.
+pub const MAX_QUEUE_ATTEMPTS: u32 = 48;
+pub const MAX_QUEUE_AGE_SEC: i64 = 7 * 86_400;
+pub const MAX_QUEUE_ROWS: usize = 50;
+
+/// Reads a numeric SQLite aggregate as a clamped u64. `TOTAL()` returns REAL (never overflows),
+/// while `COUNT()` returns INTEGER; accept both so no row is silently zeroed or dropped.
+fn read_count(row: &Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    let raw = row.get_ref(idx)?;
+    let v = match raw {
+        rusqlite::types::ValueRef::Integer(i) => i as f64,
+        rusqlite::types::ValueRef::Real(f) => f,
+        _ => 0.0,
+    };
+    Ok(if v.is_finite() && v > 0.0 {
+        v.min(MAX_TOKEN_COUNT as f64) as u64
+    } else {
+        0
+    })
+}
+
+/// Collects a `query_map` iterator, propagating SQLite evaluation and row-decoding errors instead
+/// of silently dropping corrupted/overflowing rows with `flatten()`.
+fn collect_rows<T>(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&Row<'_>) -> rusqlite::Result<T>>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.context("failed to read a local ledger row")?);
+    }
+    Ok(out)
+}
+
 impl LocalLedger {
+    /// Test-only helpers for the ack contract regression tests in agyfd-cli.
+    pub fn insert_dirty_for_tests(&self, bucket_15m: i64, model_id: &str) {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO dirty_buckets (bucket_15m, model_id, context_tier, marked_at) VALUES (?1, ?2, 'standard', 0)",
+                params![bucket_15m, model_id],
+            )
+            .unwrap();
+    }
+
+    pub fn dirty_models_for_tests(&self) -> Vec<String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_id FROM dirty_buckets ORDER BY bucket_15m")
+            .unwrap();
+        collect_rows(stmt.query_map([], |r| r.get(0)).unwrap()).unwrap()
+    }
+
     pub fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
@@ -244,11 +305,11 @@ impl LocalLedger {
                     bucket_15m,
                     turn.model_id,
                     turn.context_tier.as_str(),
-                    turn.input_tokens as i64,
-                    turn.cache_write_tokens as i64,
-                    turn.cache_read_tokens as i64,
-                    turn.thinking_tokens as i64,
-                    turn.output_tokens as i64,
+                    turn.input_tokens.min(MAX_TOKEN_COUNT) as i64,
+                    turn.cache_write_tokens.min(MAX_TOKEN_COUNT) as i64,
+                    turn.cache_read_tokens.min(MAX_TOKEN_COUNT) as i64,
+                    turn.thinking_tokens.min(MAX_TOKEN_COUNT) as i64,
+                    turn.output_tokens.min(MAX_TOKEN_COUNT) as i64,
                     account_mode.as_str(),
                     account_confidence.as_str(),
                     now_sec,
@@ -265,7 +326,12 @@ impl LocalLedger {
                         ON CONFLICT(bucket_15m, model_id, context_tier)
                         DO UPDATE SET marked_at = excluded.marked_at
                         "#,
-                        params![bucket_15m, turn.model_id, turn.context_tier.as_str(), now_sec],
+                        params![
+                            bucket_15m,
+                            turn.model_id,
+                            turn.context_tier.as_str(),
+                            now_sec
+                        ],
                     )?;
                 }
             }
@@ -284,8 +350,8 @@ impl LocalLedger {
             "#,
             params![
                 session_hmac,
-                result.step_count as i64,
-                result.total_tokens as i64,
+                result.step_count.min(MAX_TOKEN_COUNT) as i64,
+                result.total_tokens.min(MAX_TOKEN_COUNT) as i64,
                 now_sec,
             ],
         )?;
@@ -322,7 +388,10 @@ impl LocalLedger {
 
     /// Marks session odometers that are no longer present on disk (`active_on_disk = 0`)
     /// so the server can detect bulk `session.wipe` events.
-    pub fn reconcile_active_sessions(&mut self, active_cascade_ids: &BTreeSet<String>) -> Result<()> {
+    pub fn reconcile_active_sessions(
+        &mut self,
+        active_cascade_ids: &BTreeSet<String>,
+    ) -> Result<()> {
         let secret = self.ensure_device_hmac_secret()?;
         let active_hmacs: BTreeSet<String> = active_cascade_ids
             .iter()
@@ -334,7 +403,7 @@ impl LocalLedger {
                 .conn
                 .prepare("SELECT session_hmac FROM session_odometers WHERE active_on_disk = 1")?;
             let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.flatten().collect()
+            collect_rows(rows)?
         };
 
         let tx = self.conn.transaction()?;
@@ -359,11 +428,11 @@ impl LocalLedger {
                 d.model_id,
                 d.context_tier,
                 COUNT(t.dedup_key) AS turn_count,
-                COALESCE(SUM(t.input_tokens), 0),
-                COALESCE(SUM(t.cache_write_tokens), 0),
-                COALESCE(SUM(t.cache_read_tokens), 0),
-                COALESCE(SUM(t.thinking_tokens), 0),
-                COALESCE(SUM(t.output_tokens), 0)
+                COALESCE(TOTAL(t.input_tokens), 0),
+                COALESCE(TOTAL(t.cache_write_tokens), 0),
+                COALESCE(TOTAL(t.cache_read_tokens), 0),
+                COALESCE(TOTAL(t.thinking_tokens), 0),
+                COALESCE(TOTAL(t.output_tokens), 0)
             FROM dirty_buckets d
             JOIN observed_turns t
               ON t.bucket_15m = d.bucket_15m
@@ -381,16 +450,16 @@ impl LocalLedger {
                 bucket_15m: r.get(0)?,
                 model_id: r.get(1)?,
                 context_tier: ContextTier::from_str_lossy(&tier_str),
-                turn_count: r.get::<_, i64>(3)? as u64,
-                input_tokens: r.get::<_, i64>(4)? as u64,
-                cache_write_tokens: r.get::<_, i64>(5)? as u64,
-                cache_read_tokens: r.get::<_, i64>(6)? as u64,
-                thinking_tokens: r.get::<_, i64>(7)? as u64,
-                output_tokens: r.get::<_, i64>(8)? as u64,
+                turn_count: read_count(r, 3)?,
+                input_tokens: read_count(r, 4)?,
+                cache_write_tokens: read_count(r, 5)?,
+                cache_read_tokens: read_count(r, 6)?,
+                thinking_tokens: read_count(r, 7)?,
+                output_tokens: read_count(r, 8)?,
             })
         })?;
 
-        Ok(rows.flatten().collect())
+        collect_rows(rows)
     }
 
     /// Clears acknowledged dirty buckets after server confirmation.
@@ -420,17 +489,28 @@ impl LocalLedger {
         let rows = stmt.query_map([since_sec], |r| {
             Ok(SessionOdometer {
                 session_hmac: r.get(0)?,
-                max_step_count: r.get::<_, i64>(1)? as u64,
-                max_total_tokens: r.get::<_, i64>(2)? as u64,
+                max_step_count: read_count(r, 1)?,
+                max_total_tokens: read_count(r, 2)?,
                 active_on_disk: r.get::<_, i64>(3)? != 0,
                 last_seen_at: r.get(4)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        collect_rows(rows)
+    }
+
+    /// Number of queued offline payloads pending transmission (for `agyfd status` fidelity).
+    pub fn queued_payload_count(&self) -> Result<u64> {
+        self.prune_expired_queue_rows(0)?;
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_queue", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
     }
 
     pub fn enqueue_payload(&self, payload: &SyncPayload, now_sec: i64) -> Result<i64> {
         let json = serde_json::to_string(payload)?;
+        self.prune_expired_queue_rows(now_sec)?;
         self.conn.execute(
             "INSERT INTO sync_queue (payload_json, attempts, next_retry_at, created_at) VALUES (?1, 0, ?2, ?2)",
             params![json, now_sec],
@@ -438,33 +518,69 @@ impl LocalLedger {
         let id = self.conn.last_insert_rowid();
         // Bound offline queue size to prevent unbounded growth during extended outages
         self.conn.execute(
-            "DELETE FROM sync_queue WHERE id NOT IN (SELECT id FROM sync_queue ORDER BY id DESC LIMIT 50)",
-            [],
+            "DELETE FROM sync_queue WHERE id NOT IN (SELECT id FROM sync_queue ORDER BY id DESC LIMIT ?1)",
+            params![MAX_QUEUE_ROWS as i64],
         )?;
         Ok(id)
     }
 
-    /// Returns the 20 oldest-due queued payloads, and drops entries that have exceeded
-    /// `MAX_QUEUE_ATTEMPTS` so one permanently rejected payload cannot stall the drain loop.
-    pub fn due_queued_payloads(&self, now_sec: i64) -> Result<Vec<(i64, String, u32)>> {
-        const MAX_QUEUE_ATTEMPTS: u32 = 48; // >= 24h of 30m backoff
-        self.conn.execute(
-            "DELETE FROM sync_queue WHERE attempts >= ?1",
-            params![MAX_QUEUE_ATTEMPTS as i64],
+    /// Deletes queued rows that exceeded the max attempt count or the wall-clock TTL.
+    /// `now_sec == 0` skips the clock-based expiry (used by status/accounting queries).
+    fn prune_expired_queue_rows(&self, now_sec: i64) -> Result<u64> {
+        let deleted = self.conn.execute(
+            "DELETE FROM sync_queue WHERE attempts >= ?1 OR (?2 > 0 AND created_at < ?3)",
+            params![
+                MAX_QUEUE_ATTEMPTS as i64,
+                now_sec,
+                now_sec.saturating_sub(MAX_QUEUE_AGE_SEC)
+            ],
         )?;
+        Ok(deleted as u64)
+    }
+
+    /// Returns the 20 oldest-due queued payloads, after dropping entries that have exceeded
+    /// `MAX_QUEUE_ATTEMPTS` or `MAX_QUEUE_AGE_SEC` so one permanently rejected (or stale) payload
+    /// cannot stall the drain loop. Expired/stale rows are counted so the CLI can surface them.
+    pub fn due_queued_payloads(&self, now_sec: i64) -> Result<Vec<(i64, String, u32)>> {
+        let expired = self.prune_expired_queue_rows(now_sec)?;
+        self.record_queue_discards(expired)?;
         let mut stmt = self.conn.prepare(
             "SELECT id, payload_json, attempts FROM sync_queue WHERE next_retry_at <= ?1 ORDER BY id ASC LIMIT 20",
         )?;
         let rows = stmt.query_map([now_sec], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32))
         })?;
-        Ok(rows.flatten().collect())
+        collect_rows(rows)
     }
 
     pub fn delete_queued_payload(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM sync_queue WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    /// Cumulative count of queue rows discarded by the max-attempt/expiry policy. Counts only,
+    /// never payload contents, so a status/audit surface can report the policy without leaking data.
+    fn record_queue_discards(&self, added: u64) -> Result<()> {
+        if added == 0 {
+            return Ok(());
+        }
+        let current = self
+            .get_kv("queue_discarded_count")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        self.set_kv(
+            "queue_discarded_count",
+            &current.saturating_add(added).to_string(),
+        )
+    }
+
+    /// Cumulative count of queue rows discarded by the max-attempt/expiry policy.
+    pub fn queue_discarded_count(&self) -> Result<u64> {
+        Ok(self
+            .get_kv("queue_discarded_count")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0))
     }
 
     /// Exponential backoff: 30s -> 60s -> 300s -> 1800s.
@@ -483,8 +599,10 @@ impl LocalLedger {
         Ok(())
     }
 
-    pub fn record_last_audit_payload(&self, payload: &SyncPayload) -> Result<()> {
-        self.set_kv("last_audit_payload", &serde_json::to_string_pretty(payload)?)
+    /// Records the exact JSON body string that was put on the wire, so `agyfd audit` never reports
+    /// a payload that was never transmitted (or a different serialization than the actual request).
+    pub fn record_last_audit_body(&self, body: &str) -> Result<()> {
+        self.set_kv("last_audit_payload", body)
     }
 
     pub fn get_last_audit_payload(&self) -> Result<Option<String>> {
@@ -496,7 +614,9 @@ impl LocalLedger {
             r#"
             SELECT model_id,
                    COUNT(*) AS turns,
-                   COALESCE(SUM(input_tokens + cache_write_tokens + cache_read_tokens + thinking_tokens + output_tokens), 0) AS total
+                   COALESCE(TOTAL(input_tokens), 0) + COALESCE(TOTAL(cache_write_tokens), 0)
+                     + COALESCE(TOTAL(cache_read_tokens), 0) + COALESCE(TOTAL(thinking_tokens), 0)
+                     + COALESCE(TOTAL(output_tokens), 0) AS total
             FROM observed_turns
             WHERE bucket_15m >= ?1 AND account_mode = 'family'
             GROUP BY model_id
@@ -504,12 +624,8 @@ impl LocalLedger {
             "#,
         )?;
         let rows = stmt.query_map([since_sec], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-            ))
+            Ok((r.get::<_, String>(0)?, read_count(r, 1)?, read_count(r, 2)?))
         })?;
-        Ok(rows.flatten().collect())
+        collect_rows(rows)
     }
 }

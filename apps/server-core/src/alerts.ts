@@ -1,5 +1,5 @@
 import type { SqlDriver } from './db.js';
-import { LATEST_PRICING_JOIN_SQL } from './pricing.js';
+import { LATEST_PRICING_JOIN_SQL, WEIGHTED_USAGE_AGGREGATE_SQL } from './pricing.js';
 
 export interface AlertConfigRow {
   id: string;
@@ -35,63 +35,46 @@ async function hmacSha256Base64(keyStr: string, msgStr: string): Promise<string>
   return toBase64(sig);
 }
 
+/** Exact per-provider host allowlist. Workers has no DNS socket, so lexical IP/private-range
+ *  denylists can always be bypassed by DNS rebinding (localtest.me, nip.io, ...). Only official
+ *  provider endpoints are accepted; an exact hostname (plus https) makes rebinding impossible. */
+const PROVIDER_HOSTS: Record<AlertConfigRow['provider'], readonly string[]> = {
+  feishu: ['open.feishu.cn', 'open.larksuite.com'],
+  wecom: ['qyapi.weixin.qq.com'],
+  dingtalk: ['oapi.dingtalk.com'],
+  telegram: ['api.telegram.org'],
+  discord: ['discord.com', 'discordapp.com'],
+};
+
+const ALLOWED_WEBHOOK_HOSTS = new Set(Object.values(PROVIDER_HOSTS).flat());
+
 /**
- * Validates outbound webhook URLs to block non-HTTP(S) schemes and private/loopback/metadata SSRF targets.
+ * Validates outbound webhook URLs as https-only, exact official provider hostnames.
+ * When `provider` is supplied the URL must belong to that provider; without it any officially
+ * supported provider hostname is accepted (e.g. the admin create-alert route).
  */
-export function validateWebhookUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+export function validateWebhookUrl(
+  raw: string,
+  provider?: string,
+): { ok: true; url: string } | { ok: false; error: string } {
   let parsed: URL;
   try {
     parsed = new URL(raw.trim());
   } catch {
     return { ok: false, error: 'invalid webhook URL' };
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { ok: false, error: 'webhook URL must use http or https' };
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'webhook URL must use https' };
   }
-  let host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  // Normalize both IPv4-mapped IPv6 forms (::ffff:127.0.0.1 and ::ffff:7f00:1) before checks.
-  if (host.includes(':')) {
-    const mapped = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/)
-      ?? host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (mapped?.[1] && !mapped[2]) {
-      host = mapped[1];
-    } else if (mapped?.[1] && mapped[2]) {
-      const a = parseInt(mapped[1], 16);
-      const b = parseInt(mapped[2], 16);
-      host = `${a >> 8}.${a & 255}.${b >> 8}.${b & 255}`;
-    }
+  if (parsed.username || parsed.password || parsed.port) {
+    return { ok: false, error: 'webhook URL must not contain credentials or an explicit port' };
   }
-  // Any IPv6 literal that is not loopback/unspecified is not a supported webhook host;
-  // rejecting it here also blocks exotic IPv6 encodings of private ranges.
-  if (host.includes(':') && host !== '::1' && host !== '::') {
-    return { ok: false, error: 'webhook URL must not use IPv6 literals' };
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!ALLOWED_WEBHOOK_HOSTS.has(host)) {
+    return { ok: false, error: 'webhook URL host is not an official provider domain' };
   }
-  // Numeric / alternate-notation IPv4 hosts (2130706433, 0x7f000001, 0177.0.0.1) bypass
-  // string prefix checks; reject any hostname that isn't a plain DNS name or IPv6 literal.
-  if (/^[0-9.]+$/.test(host) && !/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
-    return { ok: false, error: 'webhook URL must not use numeric host forms' };
-  }
-  if (
-    host === 'localhost' ||
-    host === '0.0.0.0' ||
-    parsed.username ||
-    parsed.password ||
-    (parsed.port && parsed.port !== '80' && parsed.port !== '443') ||
-    host === '::1' ||
-    host === '::' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host.startsWith('127.') ||
-    host.startsWith('10.') ||
-    host.startsWith('169.254.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('fe80:') ||
-    host.startsWith('fc') ||
-    host.startsWith('fd') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-    /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host)
-  ) {
-    return { ok: false, error: 'webhook URL must not point to private or loopback addresses' };
+  if (provider && !(PROVIDER_HOSTS[provider as AlertConfigRow['provider']] ?? []).includes(host)) {
+    return { ok: false, error: 'webhook URL host does not match the alert provider' };
   }
   return { ok: true, url: parsed.toString() };
 }
@@ -103,15 +86,20 @@ export async function dispatchAlert(
   markdownBody: string,
   dedupKey?: string,
   cooldownSec = 3600,
+  /** Batched callers have already resolved cooldowns with one IN (...) query. */
+  skipDedupLookup = false,
+  timeoutMs = 10_000,
 ): Promise<{ sent: boolean; reason?: string }> {
-  const checked = validateWebhookUrl(alert.webhook_url);
+  // Revalidate the *stored* URL against the *stored* provider: configs may predate the
+  // hostname allowlist or have been inserted directly into the DB.
+  const checked = validateWebhookUrl(alert.webhook_url, alert.provider);
   if (!checked.ok) {
     return { sent: false, reason: checked.error };
   }
 
   const now = Math.floor(Date.now() / 1000);
 
-  if (dedupKey) {
+  if (dedupKey && !skipDedupLookup) {
     const prev = await db.queryOne<{ sent_at: number }>(
       `SELECT sent_at FROM alert_deliveries WHERE dedup_key = ?`,
       [dedupKey],
@@ -185,7 +173,7 @@ export async function dispatchAlert(
     body: JSON.stringify(body),
     // Never follow redirects: a 30x to a private/metadata target would bypass URL validation.
     redirect: 'manual',
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!resp.ok) {
@@ -201,6 +189,91 @@ export async function dispatchAlert(
     );
   }
   return { sent: true };
+}
+
+const MAX_ALERT_CONFIGS = 20;
+const MAX_LOW_QUOTA_CANDIDATES = 50;
+const MAX_DEDUP_KEYS = 200; // bound IN (...) bind parameters
+const BATCH_FETCH_TIMEOUT_MS = 5_000;
+
+/**
+ * Deferred, batched version of checkAndSendLowQuotaAlerts for the /sync fanout. Loads the
+ * enabled configs ONCE, resolves all dedup cooldowns with one IN (...) query, and dispatches
+ * concurrently (bounded config count, bounded fetch timeout). Never rejects: this runs from
+ * ctx.waitUntil / setImmediate after the response has been sent.
+ */
+export async function dispatchLowQuotaAlertsBatched(
+  db: SqlDriver,
+  candidates: Array<{ pool_id: string; remaining_fraction: number; is_disabled: boolean }>,
+): Promise<void> {
+  const valid = candidates
+    .filter(
+      (c) =>
+        !c.is_disabled &&
+        typeof c.pool_id === 'string' &&
+        c.pool_id.length > 0 &&
+        typeof c.remaining_fraction === 'number' &&
+        Number.isFinite(c.remaining_fraction),
+    )
+    .slice(0, MAX_LOW_QUOTA_CANDIDATES);
+  if (valid.length === 0) return;
+
+  try {
+    const configs = (
+      await db.query<AlertConfigRow>(
+        `SELECT * FROM alert_configs WHERE enabled = 1 AND notify_low_quota = 1 LIMIT ?`,
+        [MAX_ALERT_CONFIGS],
+      )
+    ).slice(0, MAX_ALERT_CONFIGS);
+    if (configs.length === 0) return;
+
+    const hourSlot = Math.floor(Date.now() / 3600_000);
+    const now = Math.floor(Date.now() / 1000);
+    type Task = { cfg: AlertConfigRow; poolId: string; remPct: number; dedupKey: string };
+    const tasks: Task[] = [];
+    for (const c of valid) {
+      const remPct = Math.max(0, Math.min(100, c.remaining_fraction * 100));
+      for (const cfg of configs) {
+        if (remPct > cfg.low_quota_threshold_pct) continue;
+        if (tasks.length >= MAX_DEDUP_KEYS) break;
+        tasks.push({
+          cfg,
+          poolId: c.pool_id,
+          remPct,
+          dedupKey: `low_quota:${cfg.id}:${c.pool_id}:${hourSlot}`,
+        });
+      }
+      if (tasks.length >= MAX_DEDUP_KEYS) break;
+    }
+    if (tasks.length === 0) return;
+
+    const dedupKeys = [...new Set(tasks.map((t) => t.dedupKey))];
+    const placeholders = dedupKeys.map(() => '?').join(',');
+    const previous = await db.query<{ dedup_key: string; sent_at: number }>(
+      `SELECT dedup_key, sent_at FROM alert_deliveries WHERE dedup_key IN (${placeholders})`,
+      dedupKeys,
+    );
+    const lastSent = new Map(previous.map((p) => [p.dedup_key, p.sent_at]));
+
+    await Promise.allSettled(
+      tasks
+        .filter((t) => now - (lastSent.get(t.dedupKey) ?? 0) >= 3600)
+        .map((t) =>
+          dispatchAlert(
+            db,
+            t.cfg,
+            `⚠️ AGY 共享池低余量预警: ${t.poolId}`,
+            `当前 **${t.poolId}** 剩余额度已降至 **${t.remPct.toFixed(1)}%**（阈值 ${t.cfg.low_quota_threshold_pct}%），请家庭组成员合理安排重型模型调用。`,
+            t.dedupKey,
+            3600,
+            true,
+            BATCH_FETCH_TIMEOUT_MS,
+          ),
+        ),
+    );
+  } catch {
+    // Deferred delivery must never surface as an unhandled rejection.
+  }
 }
 
 export async function checkAndSendLowQuotaAlerts(
@@ -268,9 +341,9 @@ export async function checkAndSendDailyReport(db: SqlDriver): Promise<void> {
     turns: number;
   }>(
     `SELECT m.display_name,
-            COALESCE(SUM(u.computed_cost_micro_usd), 0) AS raw_cost,
-            COALESCE(SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
-            COALESCE(SUM(u.turn_count), 0) AS turns
+            COALESCE(TOTAL(u.computed_cost_micro_usd), 0) AS raw_cost,
+            COALESCE(${WEIGHTED_USAGE_AGGREGATE_SQL}, 0) AS weighted_cost,
+            COALESCE(TOTAL(u.turn_count), 0) AS turns
      FROM usage_buckets_15m u
      JOIN devices d ON d.id = u.device_id
      JOIN members m ON m.id = d.member_id

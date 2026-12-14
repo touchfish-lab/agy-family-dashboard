@@ -1,27 +1,35 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { HTTPException } from 'hono/http-exception';
+import { secureHeaders } from 'hono/secure-headers';
 import type { Context } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 
-import type { SqlDriver } from './db.js';
+import type { SqlDriver, SqlStatement } from './db.js';
 import { emailHmacHex, randomTokenHex, sha256Hex, timingSafeEqualStr, verifyCfAccessJwt } from './crypto.js';
 import { initializeSchema } from './schema.js';
 import {
   computeCostMicroUsd,
-  findPricingRule,
+  deriveGt200kRates,
   LATEST_PRICING_JOIN_SQL,
+  MAX_COST_MICRO_USD,
+  OFFICIAL_QUOTA_POOLS,
+  usdPerMillionToMicro,
+  WEIGHTED_USAGE_AGGREGATE_SQL,
   recomputeModelBuckets,
+  type PricingRule,
 } from './pricing.js';
 import {
   computeGhostIntersection,
-  detectQuotaOutlier,
   evaluateMemberGuardrail,
   runCalibrationAndAudit,
 } from './calibration.js';
 import {
   checkAndSendDailyReport,
-  checkAndSendLowQuotaAlerts,
   dispatchAlert,
+  dispatchLowQuotaAlertsBatched,
   validateWebhookUrl,
   type AlertConfigRow,
 } from './alerts.js';
@@ -39,6 +47,10 @@ export interface ServerAppOptions {
   cfAccessTeamDomain?: string;
   /** Cloudflare Access Application Audience (AUD) tag — required when trusting headers. */
   cfAccessAud?: string;
+  /** Schedules background work after the response (ctx.waitUntil on Workers, setImmediate on Node). */
+  defer?: (task: () => Promise<void>) => void;
+  /** Trusted client IP supplied by the runtime (getConnInfo on @hono/node-server). */
+  clientIp?: (c: Context) => string;
 }
 
 interface DeviceAuth {
@@ -53,8 +65,51 @@ interface WebAuth {
   member_id: string | null;
 }
 
-function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+/** Bounded helpers for admin-supplied values (never written to REAL/INTEGER columns unchecked). */
+export function clampPct(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : fallback;
+}
+
+export function nonEmptyString(v: unknown, maxLen: number): string {
+  return typeof v === 'string' ? v.trim().slice(0, maxLen) : '';
+}
+
+function placeholders(values: unknown[]): string {
+  return values.map(() => '?').join(', ');
+}
+
+/** Runs a chunked IN (...) query so D1/SQLite bind-parameter limits are never exceeded. */
+async function queryChunks<T>(
+  db: SqlDriver,
+  keys: unknown[][],
+  chunkSize: number,
+  buildSql: (chunk: unknown[][]) => string,
+  buildParams: (chunk: unknown[][]) => unknown[] = (chunk) => chunk.flat() as unknown[],
+): Promise<T[]> {
+  const out: T[] = [];
+  for (let i = 0; i < keys.length; i += chunkSize) {
+    const chunk = keys.slice(i, i + chunkSize);
+    out.push(...(await db.query<T>(buildSql(chunk), buildParams(chunk))));
+  }
+  return out;
+}
+
+/**
+ * Runs a bounded conditional INSERT and verifies the row actually landed by its unique hash.
+ * D1 does not reliably report `meta.changes` for `INSERT ... SELECT ... WHERE ...`, so the
+ * `changes` value is only a fast-path hint; the follow-up existence SELECT is authoritative.
+ */
+async function insertIfBelowCap(
+  db: SqlDriver,
+  insert: { sql: string; params: unknown[] },
+  exists: { sql: string; params: unknown[] },
+): Promise<boolean> {
+  const res = await db.execute(insert.sql, insert.params);
+  if (res.changes === 1) return true;
+  return Boolean(await db.queryOne(exists.sql, exists.params));
+}
+
+function compareSemver(a: string, b: string): number {  const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
   const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
   for (let i = 0; i < 3; i++) {
     const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
@@ -65,7 +120,12 @@ function compareSemver(a: string, b: string): number {
 
 // Bounds every untrusted numeric token/count. Prevents Infinity/NaN costs, SQLite integer
 // overflow and i64 decode failures on the client, while still allowing huge legitimate usage.
-const MAX_TOKEN_COUNT = 9_000_000_000_000_000; // < Number.MAX_SAFE_INTEGER / 1000
+const MAX_TOKEN_COUNT = 1_000_000_000; // keeps SUM over retained buckets well inside i64
+// A single /sync may reference at most this many distinct model/pool identifiers. Together with
+// the 500-bucket batch cap this bounds per-device key cardinality in the append-mostly tables.
+const MAX_SYNC_MODELS = 32;
+const MAX_SYNC_POOLS = 8;
+const OFFICIAL_POOL_IDS = new Set<string>(OFFICIAL_QUOTA_POOLS);
 export function safeNonNegInt(v: unknown): number {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return 0;
   return Math.min(MAX_TOKEN_COUNT, Math.floor(v));
@@ -85,25 +145,57 @@ export function safeVersion(v: unknown): string {
 
 const MAX_REQUEST_BYTES = 1_000_000;
 const RATE_WINDOW_SEC = 60;
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const MAX_RATE_KEYS = 4096;
+// Limits per route: unauthenticated credential routes are strict; authenticated sync/admin get
+// a generous ceiling that still stops accidental or deliberate hot loops.
+const RATE_LIMITS: Record<string, number> = {
+  '/api/v1/join': 10,
+  '/api/v1/auth/admin-login': 10,
+  '/api/v1/auth/open-ticket': 10,
+  '/api/v1/auth/redeem': 20,
+  '/api/v1/sync': 120,
+  '/api/v1/member/device-invite': 10,
+  '/api/v1/member/burst-confirm': 20,
+  '/api/v1/admin/invites': 20,
+  '/api/v1/admin/calibrate': 10,
+};
 
-/** Best-effort per-isolate limiter for unauthenticated / credential-bearing endpoints. */
-function rateLimited(key: string, limit: number): boolean {
-  const now = Math.floor(Date.now() / 1000);
-  if (rateBuckets.size > 4096) {
-    for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+/** Fixed-size LRU token window, local to one app instance (no unbounded module-level Map). */
+class RateLimiter {
+  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+
+  exceeded(key: string, limit: number, now: number): boolean {
+    const entry = this.buckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      this.buckets.delete(key);
+      this.buckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_SEC });
+    } else {
+      entry.count++;
+      // Refresh insertion order so the LRU evicts the least recently used key.
+      this.buckets.delete(key);
+      this.buckets.set(key, entry);
+    }
+    while (this.buckets.size > MAX_RATE_KEYS) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this.buckets.delete(oldest);
+    }
+    return (this.buckets.get(key)?.count ?? 1) > limit;
   }
-  const entry = rateBuckets.get(key);
-  if (!entry || entry.resetAt <= now) {
-    rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_SEC });
-    return false;
-  }
-  entry.count++;
-  return entry.count > limit;
 }
 
-function clientIp(c: Context): string {
-  return c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown';
+/** Trust only a runtime-injected IP (getConnInfo on Node); never attacker-controlled headers. */
+function requestIp(c: Context, opts: ServerAppOptions): string {
+  if (opts.clientIp) {
+    try {
+      return opts.clientIp(c).slice(0, 128) || 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+  // No trusted runtime injection: share one bucket instead of trusting CF-Connecting-IP or
+  // X-Forwarded-For, both of which can be set by the client on a directly reachable origin.
+  return 'unknown';
 }
 
 export function createApp(opts: ServerAppOptions): Hono {
@@ -119,6 +211,11 @@ export function createApp(opts: ServerAppOptions): Hono {
     }
   })();
 
+  const rateLimiter = new RateLimiter();
+  // Request ids are app-local (no module-level unbounded map) and never derived from headers.
+  const requestIds = new WeakMap<Context, string>();
+  const requestIdFor = (c: Context): string | null => requestIds.get(c) ?? null;
+  const buildVersion = typeof process !== 'undefined' ? process.env?.AGYFD_BUILD_VERSION ?? '' : '';
   let schemaReady: Promise<void> | null = null;
   const ensureSchema = () => {
     if (!schemaReady) {
@@ -130,41 +227,96 @@ export function createApp(opts: ServerAppOptions): Hono {
     return schemaReady;
   };
 
+  // HTTP delivery hygiene. Must be registered BEFORE cors/routes so /api/* responses get
+  // security headers, a request id and `Cache-Control: no-store` (credentialed JSON).
+  app.use('*', secureHeaders());
+  // Hono's requestId() reuses a client-supplied X-Request-Id when it matches /^\w|-=$/ .
+  // That would let a caller forge the id used in structured error logs and error responses,
+  // so generate a fresh id here instead (and overwrite the response header).
+  app.use('*', async (c, next) => {
+    const id = crypto.randomUUID();
+    requestIds.set(c, id);
+    c.header('X-Request-Id', id);
+    try {
+      await next();
+    } finally {
+      requestIds.delete(c);
+    }
+  });
+  app.use('/api/*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    await next();
+  });
+  // Bounded request errors: bad JSON must be a JSON 400, not Hono's text 500.
+  app.onError((err, c) => {
+    const badJson =
+      err instanceof SyntaxError ||
+      (err instanceof HTTPException && err.status === 400) ||
+      (err instanceof HTTPException && err.status === 413 && /body/i.test(err.message));
+    const raw = err instanceof HTTPException ? err.status : ('status' in err && typeof err.status === 'number' ? err.status : 500);
+    const status: ContentfulStatusCode = badJson
+      ? 400
+      : raw >= 400 && raw <= 599 ? (raw as ContentfulStatusCode) : 500;
+    if (!badJson) {
+      // Error messages/stacks can embed tokens or payload fragments: log the class name only.
+      console.error(JSON.stringify({
+        level: 'error',
+        event: 'request_error',
+        request_id: requestIdFor(c),
+        method: c.req.method,
+        path: c.req.path,
+        status,
+        error_kind: err instanceof Error ? err.name.slice(0, 64) : 'UnknownError',
+      }));
+    }
+    return c.json(
+      { error: badJson ? 'invalid JSON body' : 'internal server error', status, request_id: requestIdFor(c) },
+      status,
+    );
+  });
+
+  // Origins used by BOTH CORS and the CSRF check. `c.req.url` derives from the attacker-
+  // controlled Host header, so it is deliberately never used as a trust anchor.
+  const devOrigins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
+  const allowedOrigins = new Set(publicOrigin ? [publicOrigin, ...devOrigins] : [...devOrigins]);
+  const requireOrigin = (c: Context): string | null => {
+    // Never derive an externally returned URL from the attacker-controlled Host header.
+    if (publicOrigin) return publicOrigin.replace(/\/$/, '');
+    try {
+      const u = new URL(c.req.url);
+      if (/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(u.hostname)) return u.origin;
+    } catch { /* ignore */ }
+    return null;
+  };
+  const originAllowed = (origin: string) => allowedOrigins.has(origin);
+
   app.use(
     '/api/*',
     cors({
-      origin: (origin) => {
-        if (!origin) return '*';
-        if (publicOrigin && origin === publicOrigin) return origin;
-        if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) return origin;
-        return '';
-      },
+      origin: (origin) => (origin ? (originAllowed(origin) ? origin : '') : '*'),
       credentials: true,
       allowHeaders: ['Authorization', 'Content-Type', 'X-Admin-Key', 'X-Agyfd-Client-Version'],
     }),
   );
+  app.use(
+    '/api/*',
+    bodyLimit({
+      maxSize: MAX_REQUEST_BYTES,
+      onError: (c) =>
+        c.json({ error: 'request body too large', status: 413, request_id: requestIdFor(c) }, 413),
+    }),
+  );
   app.use('/api/*', async (c, next) => {
-    // Bound request bodies before c.req.json() buffers them (container has a 384MB cap).
-    if (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'PATCH') {
-      const len = Number(c.req.header('Content-Length') ?? 0);
-      if (len > MAX_REQUEST_BYTES) return c.json({ error: 'request body too large' }, 413);
-      // Unauthenticated credential endpoints get a strict per-IP limit against brute force.
-      if (c.req.path === '/api/v1/join' || c.req.path === '/api/v1/auth/admin-login') {
-        if (rateLimited(`${c.req.path}:${clientIp(c)}`, 10)) {
-          return c.json({ error: 'too many requests' }, 429);
-        }
-      }
+    const now = Math.floor(Date.now() / 1000);
+    const limit = RATE_LIMITS[c.req.path];
+    if (limit !== undefined && rateLimiter.exceeded(`${c.req.path}:${requestIp(c, opts)}`, limit, now)) {
+      return c.json({ error: 'too many requests' }, 429);
     }
     // Cookie-authenticated state-changing requests must originate from our own origin (or be
-    // non-browser clients without an Origin header). Reflecting arbitrary localhost origins
-    // with credentials:true otherwise enables CSRF from any page on a local port.
+    // non-browser clients without an Origin header).
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && c.req.method !== 'OPTIONS') {
       const origin = c.req.header('Origin');
-      if (origin) {
-        const requestOrigin = new URL(c.req.url).origin;
-        const allowed = origin === requestOrigin || (publicOrigin !== null && origin === publicOrigin);
-        if (!allowed) return c.json({ error: 'cross-origin request rejected' }, 403);
-      }
+      if (origin && !originAllowed(origin)) return c.json({ error: 'cross-origin request rejected' }, 403);
     }
     await next();
   });
@@ -172,6 +324,16 @@ export function createApp(opts: ServerAppOptions): Hono {
     await ensureSchema();
     await next();
   });
+
+  const defer = (task: () => Promise<void>): void => {
+    if (opts.defer) {
+      opts.defer(task);
+      return;
+    }
+    setImmediate(() => {
+      void task().catch((err) => console.error('[agyfd] deferred task failed:', err));
+    });
+  };
 
   async function resolveDeviceAuth(c: Context): Promise<DeviceAuth | null> {
     const header = c.req.header('Authorization') ?? '';
@@ -200,9 +362,9 @@ export function createApp(opts: ServerAppOptions): Hono {
     // Optional Cloudflare Access support (STRICTLY opt-in). The JWT MUST be cryptographically
     // verified against the team's JWKS; the email header alone is never trusted, and the verified
     // JWT email is used instead of the spoofable header.
-    const cfJwt = trustCfAccess ? c.req.header('Cf-Access-Jwt-Assertion') : undefined;
+    const cfJwt = trustCfAccess ? c.req.header('Cf-Access-Jwt-Assertion') ?? '' : '';
     const cfEmail = trustCfAccess && opts.cfAccessTeamDomain && opts.cfAccessAud
-      ? await verifyCfAccessJwt(cfJwt ?? '', opts.cfAccessTeamDomain, opts.cfAccessAud)
+      ? await verifyCfAccessJwt(cfJwt, opts.cfAccessTeamDomain, opts.cfAccessAud)
       : null;
     if (cfEmail) {
       const saltRow = await db.queryOne<{ value: string }>(
@@ -244,7 +406,11 @@ export function createApp(opts: ServerAppOptions): Hono {
     return null;
   }
 
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0' }));
+  // Hono's default 404 is plain text. Both the Node runtime (SPA catch-all) and the Worker
+  // (ASSETS fallback) need unknown API paths to be distinguishable JSON 404s.
+  app.notFound((c) => c.json({ error: 'not found' }, 404));
+
+  app.get('/api/health', (c) => c.json({ ok: true, version: buildVersion || '0.1.0' }));
 
   // --- 1. One-time short-lived invite exchange (`agyfd join`) ---
   app.post('/api/v1/join', async (c) => {
@@ -319,7 +485,9 @@ export function createApp(opts: ServerAppOptions): Hono {
         deviceName,
         platform,
         tokenHash,
-        body.client_version ?? '0.1.0',
+        body.client_version && typeof body.client_version === 'string'
+          ? safeVersion(body.client_version)
+          : '0.1.0',
         now,
         now,
       ],
@@ -397,7 +565,12 @@ export function createApp(opts: ServerAppOptions): Hono {
     const minVerRow = await db.queryOne<{ value: string }>(
       `SELECT value FROM system_settings WHERE key = 'min_client_version'`,
     );
-    const clientVer = safeVersion(body.client_version ?? c.req.header('X-Agyfd-Client-Version'));
+    // Prefer the (typed) header but fall back to body.client_version: the Rust CLI sends the
+    // version in the JSON body only, and gating it at 0.0.0 would spuriously return HTTP 426.
+    const clientVer = safeVersion(
+      c.req.header('X-Agyfd-Client-Version') ??
+        (typeof body.client_version === 'string' ? body.client_version : '0.0.0'),
+    );
     if (minVerRow && compareSemver(clientVer, minVerRow.value) < 0) {
       return c.json(
         {
@@ -410,7 +583,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     }
 
     const now = Math.floor(Date.now() / 1000);
-    const statements = [];
+    const statements: SqlStatement[] = [];
     const externalExempt = body.account_mode === 'external_exempt';
     const buckets = Array.isArray(body.buckets) && !externalExempt ? body.buckets.slice(0, 500) : [];
     const odometers = Array.isArray(body.session_odometers) ? body.session_odometers.slice(0, 500) : [];
@@ -420,7 +593,15 @@ export function createApp(opts: ServerAppOptions): Hono {
     // 500-bucket batch cap and per-bucket validation can never silently lose usage.
     const acknowledged: Array<{ bucket_15m: number; model_id: string; context_tier: string }> = [];
 
-    // Upsert 15m buckets with monotonic token protection + server-side unified pricing
+    // Prefetch all pricing versions and existing high-water marks in bounded IN (...) chunks
+    // instead of one awaited SELECT per bucket (previously ~1,000 sequential queries/sync).
+    const preparedBuckets: Array<{
+      deviceId: string;      bucket15m: number;
+      modelId: string;
+      tier: string;
+      incoming: { turn_count: number; input_tokens: number; cache_write_tokens: number; cache_read_tokens: number; thinking_tokens: number; output_tokens: number; context_tier: string };
+    }> = [];
+    const modelIdSet = new Set<string>();
     for (const b of buckets) {
       if (
         !b ||
@@ -428,59 +609,124 @@ export function createApp(opts: ServerAppOptions): Hono {
         !b.model_id.trim() ||
         typeof b.bucket_15m !== 'number' ||
         !Number.isFinite(b.bucket_15m) ||
-        b.bucket_15m < 1_577_836_800 ||
-        b.bucket_15m > now + 86_400
-      ) {
-        continue;
-      }
-      const bucket15m = Math.floor(b.bucket_15m / 900) * 900;
+        b.bucket_15m < now - 7 * 86_400 ||
+        b.bucket_15m > now + 900
+      ) continue;
       const modelId = safeIdentifier(b.model_id, 128);
       if (!modelId) continue;
-      const tier = b.context_tier === 'gt200k' ? 'gt200k' : 'standard';
+      // Bound distinct model keys per sync: SQLite/D1 have no per-device cardinality cap and
+      // 500 arbitrary model ids per sync would grow usage_buckets_15m/pricing_rules unbounded.
+      if (!modelIdSet.has(modelId)) {
+        if (modelIdSet.size >= MAX_SYNC_MODELS) continue;
+        modelIdSet.add(modelId);
+      }
+      preparedBuckets.push({
+        deviceId: auth.device_id,
+        bucket15m: Math.floor(b.bucket_15m / 900) * 900,
+        modelId,
+        tier: b.context_tier === 'gt200k' ? 'gt200k' : 'standard',
+        incoming: {
+          turn_count: safeNonNegInt(b.turn_count),
+          input_tokens: safeNonNegInt(b.input_tokens),
+          cache_write_tokens: safeNonNegInt(b.cache_write_tokens),
+          cache_read_tokens: safeNonNegInt(b.cache_read_tokens),
+          thinking_tokens: safeNonNegInt(b.thinking_tokens),
+          output_tokens: safeNonNegInt(b.output_tokens),
+          context_tier: b.context_tier === 'gt200k' ? 'gt200k' : 'standard',
+        },
+      });
+    }
+
+    // Load every pricing version for the models in this sync with ONE bounded IN query, then
+    // binary-search effective_from in JS (same rule selection as findPricingRule).
+    const modelIds = [...new Set(preparedBuckets.map((b) => b.modelId))];
+    const rulesByModel = new Map<string, PricingRule[]>();
+    for (let i = 0; i < modelIds.length; i += 90) {
+      const chunk = modelIds.slice(i, i + 90);
+      const rows = await db.query<PricingRule>(
+        `SELECT * FROM pricing_rules WHERE model_id IN (${placeholders(chunk)}) ORDER BY effective_from ASC`,
+        chunk,
+      );
+      for (const rule of rows) {
+        const list = rulesByModel.get(rule.model_id) ?? [];
+        list.push(rule);
+        rulesByModel.set(rule.model_id, list);
+      }
+    }
+    const ruleAt = (modelId: string, at: number): PricingRule | null => {
+      const rules = rulesByModel.get(modelId);
+      if (!rules || rules.length === 0 || rules[0].effective_from > at) return null;
+      let lo = 0;
+      let hi = rules.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (rules[mid].effective_from <= at) lo = mid;
+        else hi = mid - 1;
+      }
+      return rules[lo];
+    };
+
+    // One bounded row-value IN query for all existing high-water marks (~100 binds/chunk).
+    const prevRows = await queryChunks<{
+      device_id: string; bucket_15m: number; model_id: string; context_tier: string;
+      turn_count: number; input_tokens: number; cache_write_tokens: number;
+      cache_read_tokens: number; thinking_tokens: number; output_tokens: number;
+      computed_cost_micro_usd: number;
+    }>(
+      db,
+      preparedBuckets.map((b) => [b.deviceId, b.bucket15m, b.modelId, b.tier]),
+      24,
+      (chunk) =>
+        `SELECT device_id, bucket_15m, model_id, context_tier, turn_count, input_tokens,
+                cache_write_tokens, cache_read_tokens, thinking_tokens, output_tokens,
+                computed_cost_micro_usd
+         FROM usage_buckets_15m
+         WHERE (device_id, bucket_15m, model_id, context_tier) IN (${chunk.map(() => '(?, ?, ?, ?)').join(', ')})`,
+    );
+    const prevByKey = new Map(
+      prevRows.map((r) => [`${r.device_id}|${r.bucket_15m}|${r.model_id}|${r.context_tier}`, r]),
+    );
+
+    // Upsert 15m buckets with monotonic token protection + server-side unified pricing
+    for (const b of preparedBuckets) {
+      const { deviceId, bucket15m, modelId, tier } = b;
       const ack = () => acknowledged.push({ bucket_15m: bucket15m, model_id: modelId, context_tier: tier });
-      const rule = await findPricingRule(db, modelId, bucket15m);
+      const rule = ruleAt(modelId, bucket15m);
+      const prev = prevByKey.get(`${deviceId}|${bucket15m}|${modelId}|${tier}`);
 
       // Compute cost from merged max tokens so server cost ALWAYS reflects server pricing rules
-      const prev = await db.queryOne<{
-        turn_count: number;
-        input_tokens: number;
-        cache_write_tokens: number;
-        cache_read_tokens: number;
-        thinking_tokens: number;
-        output_tokens: number;
-      }>(
-        `SELECT turn_count, input_tokens, cache_write_tokens, cache_read_tokens, thinking_tokens, output_tokens
-         FROM usage_buckets_15m
-         WHERE device_id = ? AND bucket_15m = ? AND model_id = ? AND context_tier = ?`,
-        [auth.device_id, bucket15m, modelId, tier],
-      );
-
       const merged = {
-        turn_count: Math.max(prev?.turn_count ?? 0, safeNonNegInt(b.turn_count)),
-        input_tokens: Math.max(prev?.input_tokens ?? 0, safeNonNegInt(b.input_tokens)),
-        cache_write_tokens: Math.max(prev?.cache_write_tokens ?? 0, safeNonNegInt(b.cache_write_tokens)),
-        cache_read_tokens: Math.max(prev?.cache_read_tokens ?? 0, safeNonNegInt(b.cache_read_tokens)),
-        thinking_tokens: Math.max(prev?.thinking_tokens ?? 0, safeNonNegInt(b.thinking_tokens)),
-        output_tokens: Math.max(prev?.output_tokens ?? 0, safeNonNegInt(b.output_tokens)),
+        turn_count: Math.max(prev?.turn_count ?? 0, b.incoming.turn_count),
+        input_tokens: Math.max(prev?.input_tokens ?? 0, b.incoming.input_tokens),
+        cache_write_tokens: Math.max(prev?.cache_write_tokens ?? 0, b.incoming.cache_write_tokens),
+        cache_read_tokens: Math.max(prev?.cache_read_tokens ?? 0, b.incoming.cache_read_tokens),
+        thinking_tokens: Math.max(prev?.thinking_tokens ?? 0, b.incoming.thinking_tokens),
+        output_tokens: Math.max(prev?.output_tokens ?? 0, b.incoming.output_tokens),
         context_tier: tier,
       };
 
       // Skip no-op writes to conserve Cloudflare D1 row write quota
-      if (
+      const unchanged =
         prev &&
         prev.turn_count === merged.turn_count &&
         prev.input_tokens === merged.input_tokens &&
         prev.cache_write_tokens === merged.cache_write_tokens &&
         prev.cache_read_tokens === merged.cache_read_tokens &&
         prev.thinking_tokens === merged.thinking_tokens &&
-        prev.output_tokens === merged.output_tokens
-      ) {
+        prev.output_tokens === merged.output_tokens;
+
+      const computedCost = rule
+        ? Math.min(MAX_COST_MICRO_USD, Math.max(
+            Math.min(prev?.computed_cost_micro_usd ?? 0, MAX_COST_MICRO_USD),
+            computeCostMicroUsd(merged, rule),
+          ))
+        : Math.min(prev?.computed_cost_micro_usd ?? 0, MAX_COST_MICRO_USD);
+      const pricingStatus = rule ? 'priced' : (prev?.computed_cost_micro_usd ? 'priced' : 'unpriced');
+
+      if (unchanged && computedCost === (prev?.computed_cost_micro_usd ?? 0)) {
         ack();
         continue;
       }
-
-      const computedCost = rule ? computeCostMicroUsd(merged, rule) : 0;
-      const pricingStatus = rule ? 'priced' : 'unpriced';
 
       statements.push({
         sql: `INSERT INTO usage_buckets_15m (
@@ -489,17 +735,17 @@ export function createApp(opts: ServerAppOptions): Hono {
           thinking_tokens, output_tokens, computed_cost_micro_usd, pricing_status, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, bucket_15m, model_id, context_tier) DO UPDATE SET
-          turn_count = excluded.turn_count,
-          input_tokens = excluded.input_tokens,
-          cache_write_tokens = excluded.cache_write_tokens,
-          cache_read_tokens = excluded.cache_read_tokens,
-          thinking_tokens = excluded.thinking_tokens,
-          output_tokens = excluded.output_tokens,
-          computed_cost_micro_usd = excluded.computed_cost_micro_usd,
+          turn_count = MAX(usage_buckets_15m.turn_count, excluded.turn_count),
+          input_tokens = MAX(usage_buckets_15m.input_tokens, excluded.input_tokens),
+          cache_write_tokens = MAX(usage_buckets_15m.cache_write_tokens, excluded.cache_write_tokens),
+          cache_read_tokens = MAX(usage_buckets_15m.cache_read_tokens, excluded.cache_read_tokens),
+          thinking_tokens = MAX(usage_buckets_15m.thinking_tokens, excluded.thinking_tokens),
+          output_tokens = MAX(usage_buckets_15m.output_tokens, excluded.output_tokens),
+          computed_cost_micro_usd = MAX(usage_buckets_15m.computed_cost_micro_usd, excluded.computed_cost_micro_usd),
           pricing_status = excluded.pricing_status,
           updated_at = excluded.updated_at`,
         params: [
-          auth.device_id,
+          deviceId,
           bucket15m,
           modelId,
           tier,
@@ -517,15 +763,23 @@ export function createApp(opts: ServerAppOptions): Hono {
       ack();
     }
 
-    // Track session odometers & detect bulk session.wipe
+    // Track session odometers & detect bulk session.wipe (one bounded prefetch instead of
+    // a SELECT per odometer).
+    const preparedOdometers = odometers
+      .map((odo) => ({ odo, sessionHmac: safeIdentifier(odo?.session_hmac, 128) }))
+      .filter((o) => o.sessionHmac);
+    const odoPrevRows = await queryChunks<{ device_id: string; session_hmac: string; active_on_disk: number }>(
+      db,
+      preparedOdometers.map((o) => [auth.device_id, o.sessionHmac]),
+      100,
+      (chunk) =>
+        `SELECT device_id, session_hmac, active_on_disk FROM session_odometers
+         WHERE (device_id, session_hmac) IN (${chunk.map(() => '(?, ?)').join(', ')})`,
+    );
+    const odoPrev = new Map(odoPrevRows.map((r) => [`${r.device_id}|${r.session_hmac}`, r]));
     let newlyWiped = 0;
-    for (const odo of odometers) {
-      const sessionHmac = safeIdentifier(odo?.session_hmac, 128);
-      if (!sessionHmac) continue;
-      const prev = await db.queryOne<{ active_on_disk: number }>(
-        `SELECT active_on_disk FROM session_odometers WHERE device_id = ? AND session_hmac = ?`,
-        [auth.device_id, sessionHmac],
-      );
+    for (const { odo, sessionHmac } of preparedOdometers) {
+      const prev = odoPrev.get(`${auth.device_id}|${sessionHmac}`);
       if (prev && prev.active_on_disk === 1 && !odo.active_on_disk) {
         newlyWiped++;
       }
@@ -556,13 +810,19 @@ export function createApp(opts: ServerAppOptions): Hono {
         sql: `INSERT INTO audit_events (
           event_type, severity, member_id, device_id,
           summary, details_json, status, created_at
-        ) VALUES ('session.wipe', 'info', ?, ?, ?, ?, 'open', ?)`,
+        ) SELECT 'session.wipe', 'info', ?, ?, ?, ?, 'open', ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM audit_events
+            WHERE event_type = 'session.wipe' AND device_id = ? AND created_at >= ?
+          )`,
         params: [
           auth.member_id,
           auth.device_id,
           `设备 ${auth.device_name} 检测到 ${newlyWiped} 个会话文件从磁盘删除（云端账本已保持高水位）`,
           JSON.stringify({ wiped_count: newlyWiped }),
           now,
+          auth.device_id,
+          now - 3600,
         ],
       });
     }
@@ -575,7 +835,11 @@ export function createApp(opts: ServerAppOptions): Hono {
         sql: `INSERT INTO audit_events (
           event_type, severity, member_id, device_id,
           summary, details_json, status, created_at
-        ) VALUES ('parser.drift', 'warning', ?, ?, ?, ?, 'open', ?)`,
+        ) SELECT 'parser.drift', 'warning', ?, ?, ?, ?, 'open', ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM audit_events
+            WHERE event_type = 'parser.drift' AND device_id = ? AND created_at >= ?
+          )`,
         params: [
           auth.member_id,
           auth.device_id,
@@ -593,6 +857,8 @@ export function createApp(opts: ServerAppOptions): Hono {
               : [],
           }),
           now,
+          auth.device_id,
+          now - 3600,
         ],
       });
     }
@@ -634,79 +900,125 @@ export function createApp(opts: ServerAppOptions): Hono {
       await db.batch(statements);
     }
 
-    // Store official quota snapshots (with deduplication & outlier filtering)
+    // Store official quota snapshots (deduplication, outlier filtering, batched alert dispatch)
+    const alertCandidates: Array<{ pool_id: string; remaining_fraction: number; is_disabled: boolean }> = [];
     if (!externalExempt) {
-      for (const q of quotaSnaps) {
-        if (
-          !q ||
-          typeof q.pool_id !== 'string' ||
-          !q.pool_id.trim() ||
-          typeof q.remaining_fraction !== 'number' ||
-          !Number.isFinite(q.remaining_fraction)
-        ) {
-          continue;
+      const preparedSnaps = quotaSnaps
+        .filter(
+          (q) =>
+            q &&
+            typeof q.pool_id === 'string' &&
+            !!q.pool_id.trim() &&
+            typeof q.remaining_fraction === 'number' &&
+            Number.isFinite(q.remaining_fraction),
+        )
+        .map((q) => {
+          const poolId = safeIdentifier(q.pool_id, 64);
+          const frac = Math.max(0, Math.min(1, q.remaining_fraction));
+          // Clamp client clock skew: a bogus future timestamp must never pin MAX(captured_at).
+          // Keep the original [now-86400, now+300] window so legitimate clock-skewed device
+          // snapshots are not silently re-dated into a fresh hour.
+          const capturedAt = Math.min(now + 300, Math.max(now - 86_400, safeNonNegInt(q.captured_at) || now));
+          return { q, poolId, frac, capturedAt, isDisabled: q.is_disabled ? 1 : 0,
+                   source: safeIdentifier(q.source, 32) || 'unknown' };
+        })
+        // Only the four official pools are meaningful; also cap distinct pool keys per sync.
+        .filter((q) => OFFICIAL_POOL_IDS.has(q.poolId));
+      const poolIdSet = new Set<string>();
+      const cappedSnaps = preparedSnaps.filter((q) => {
+        if (!poolIdSet.has(q.poolId)) {
+          if (poolIdSet.size >= MAX_SYNC_POOLS) return false;
+          poolIdSet.add(q.poolId);
         }
-        const poolId = safeIdentifier(q.pool_id, 64);
-        if (!poolId) continue;
-        const frac = Math.max(0, Math.min(1, q.remaining_fraction));
-        // Clamp client clock skew: a bogus future timestamp must never pin MAX(captured_at)
-        // (and therefore the whole pool/guardrail view) indefinitely.
-        const capturedAt = Math.min(now + 300, Math.max(now - 86400, safeNonNegInt(q.captured_at) || now));
-        const source = safeIdentifier(q.source, 32) || 'unknown';
-        const isDisabled = q.is_disabled ? 1 : 0;
-        const isOutlier =
-          isDisabled === 0
-            ? await detectQuotaOutlier(db, poolId, frac, auth.device_id, capturedAt)
-            : false;
+        return true;
+      });
 
-        // Deduplicate if latest snapshot for this pool in the last 10m has identical fraction & disabled state
-        const latest = await db.queryOne<{
-          remaining_fraction: number;
-          is_disabled: number;
-          captured_at: number;
-        }>(
-          `SELECT remaining_fraction, is_disabled, captured_at
-           FROM quota_snapshots
-           WHERE pool_id = ? AND is_outlier = 0
-           ORDER BY captured_at DESC, id DESC LIMIT 1`,
-          [poolId],
+      // Prefetch outlier windows, latest snapshots and audit cooldowns in bounded queries.
+      const poolIds = [...poolIdSet];
+      const recentByPool = new Map<string, number[]>();
+      for (const poolId of poolIds) {
+        const rows = await db.query<{ remaining_fraction: number }>(
+          `SELECT remaining_fraction FROM quota_snapshots
+           WHERE pool_id = ? AND source_device_id != ? AND captured_at >= ?
+             AND captured_at <= ? AND is_outlier = 0 AND is_disabled = 0
+           ORDER BY captured_at DESC LIMIT 7`,
+          [poolId, auth.device_id, now - 4800, now + 300],
         );
+        recentByPool.set(poolId, rows.map((r) => r.remaining_fraction));
+      }
+      const latestByPool = await queryChunks<{
+        pool_id: string; remaining_fraction: number; is_disabled: number; captured_at: number;
+      }>(
+        db,
+        poolIds.map((p) => [p]),
+        90,
+        (chunk) =>
+          `SELECT s.pool_id, s.remaining_fraction, s.is_disabled, s.captured_at
+           FROM quota_snapshots s
+           INNER JOIN (
+             SELECT pool_id, MAX(captured_at) AS max_ts FROM quota_snapshots
+             WHERE is_outlier = 0 AND pool_id IN (${placeholders(chunk.flat())})
+             GROUP BY pool_id
+           ) latest ON latest.pool_id = s.pool_id AND latest.max_ts = s.captured_at
+           WHERE s.is_outlier = 0
+           ORDER BY s.id DESC`,
+      );
+      const latest = new Map<string, (typeof latestByPool)[number]>();
+      for (const row of latestByPool) if (!latest.has(row.pool_id)) latest.set(row.pool_id, row);
+
+      const cooldownRows = await db.query<{ event_type: string; device_id: string; created_at: number }>(
+        `SELECT event_type, device_id, created_at FROM audit_events
+         WHERE device_id = ? AND created_at >= ?
+           AND event_type IN ('parser.drift','session.wipe','quota.outlier')`,
+        [auth.device_id, now - 3600],
+      );
+      const recentEvent = (type: string) => cooldownRows.some((r) => r.event_type === type);
+
+      const snapStatements: SqlStatement[] = [];
+      for (const { q, poolId, frac, capturedAt, isDisabled, source } of cappedSnaps) {
+        const recent = recentByPool.get(poolId) ?? [];
+        let isOutlier = false;
+        if (isDisabled === 0 && recent.length >= 2) {
+          const sorted = [...recent].sort((a, b) => a - b);
+          isOutlier = Math.abs(frac - sorted[Math.floor(sorted.length / 2)]) > 0.35;
+        }
+
+        const last = latest.get(poolId);
         const unchanged =
-          latest &&
+          last &&
           !isOutlier &&
-          Math.abs(latest.remaining_fraction - frac) < 0.0005 &&
-          latest.is_disabled === isDisabled &&
-          now - latest.captured_at < 600;
+          Math.abs(last.remaining_fraction - frac) < 0.0005 &&
+          last.is_disabled === isDisabled &&
+          now - last.captured_at < 600;
+        if (!last || !unchanged) {
+          latest.set(poolId, {
+            pool_id: poolId, remaining_fraction: frac, is_disabled: isDisabled, captured_at: capturedAt,
+          });
+        }
+        // Normalize ms-looking reset_at values and reject anything outside the current quota cycle.
+        let rawReset = typeof q.reset_at === 'number' && Number.isFinite(q.reset_at) ? q.reset_at : null;
+        if (rawReset !== null && rawReset > 1e11) rawReset /= 1000;
+        const resetAt =
+          rawReset !== null && rawReset >= now - 3600 && rawReset <= now + 30 * 86400
+            ? Math.floor(rawReset)
+            : null;
 
         if (!unchanged) {
-          await db.execute(
-            `INSERT INTO quota_snapshots (
+          snapStatements.push({
+            sql: `INSERT INTO quota_snapshots (
               captured_at, source_device_id, pool_id,
               remaining_fraction, reset_at, is_disabled, is_outlier, source
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              capturedAt,
-              auth.device_id,
-              poolId,
-              frac,
-              typeof q.reset_at === 'number' && Number.isFinite(q.reset_at)
-                && q.reset_at >= now && q.reset_at <= now + 90 * 86400
-                ? Math.floor(q.reset_at)
-                : null,
-              isDisabled,
-              isOutlier ? 1 : 0,
-              source,
-            ],
-          );
+            params: [capturedAt, auth.device_id, poolId, frac, resetAt, isDisabled, isOutlier ? 1 : 0, source],
+          });
         }
-
-        if (isOutlier) {
-          await db.execute(
-            `INSERT INTO audit_events (
+        if (isOutlier && !recentEvent('quota.outlier')) {
+          snapStatements.push({
+            sql: `INSERT INTO audit_events (
               event_type, severity, member_id, device_id, pool_id,
               summary, details_json, status, created_at
             ) VALUES ('quota.outlier', 'info', ?, ?, ?, ?, ?, 'resolved', ?)`,
-            [
+            params: [
               auth.member_id,
               auth.device_id,
               poolId,
@@ -714,11 +1026,20 @@ export function createApp(opts: ServerAppOptions): Hono {
               JSON.stringify({ remaining_fraction: frac }),
               now,
             ],
-          );
-        } else {
-          await checkAndSendLowQuotaAlerts(db, poolId, frac, Boolean(q.is_disabled));
+          });
+          cooldownRows.push({ event_type: 'quota.outlier', device_id: auth.device_id, created_at: now });
+        }
+        if (!isOutlier) {
+          alertCandidates.push({ pool_id: poolId, remaining_fraction: frac, is_disabled: Boolean(isDisabled) });
         }
       }
+      if (snapStatements.length > 0) await db.batch(snapStatements);
+    }
+
+    // Webhook fanout never blocks the device response: one batched config/dedup load and
+    // Promise.allSettled dispatch scheduled via the runtime's defer hook (or setImmediate).
+    if (alertCandidates.length > 0) {
+      defer(() => dispatchLowQuotaAlertsBatched(db, alertCandidates));
     }
 
     const guardrail = await evaluateMemberGuardrail(db, auth.member_id);
@@ -752,15 +1073,22 @@ export function createApp(opts: ServerAppOptions): Hono {
     const ticket = randomTokenHex(24);
     const hash = await sha256Hex(ticket);
 
-    await db.execute(
-      `INSERT INTO auth_tickets (ticket_sha256, member_id, role, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [hash, auth.member_id, auth.role, now + 300, now],
+    const ticketInserted = await insertIfBelowCap(
+      db,
+      {
+        sql: `INSERT INTO auth_tickets (ticket_sha256, member_id, role, expires_at, created_at)
+              SELECT ?, ?, ?, ?, ?
+              WHERE (SELECT COUNT(*) FROM auth_tickets WHERE used_at IS NULL AND expires_at >= ?) < 20`,
+        params: [hash, auth.member_id, auth.role, now + 300, now, now],
+      },
+      { sql: `SELECT 1 AS ok FROM auth_tickets WHERE ticket_sha256 = ?`, params: [hash] },
     );
+    if (!ticketInserted) return c.json({ error: 'too many active login tickets' }, 429);
 
-    const origin = publicOrigin ?? new URL(c.req.url).origin;
+    const origin = requireOrigin(c);
+    if (!origin) return c.json({ error: 'PUBLIC_BASE_URL must be configured for login tickets' }, 503);
     return c.json({
-      url: `${origin.replace(/\/$/, '')}/api/v1/auth/redeem?ticket=${ticket}`,
+      url: `${origin}/api/v1/auth/redeem?ticket=${ticket}`,
       expires_in: 300,
     });
   });
@@ -792,16 +1120,24 @@ export function createApp(opts: ServerAppOptions): Hono {
     const sessionToken = randomTokenHex(32);
     const sessHash = await sha256Hex(sessionToken);
 
-    await db.execute(
-      `INSERT INTO auth_sessions (session_sha256, member_id, role, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [sessHash, row.member_id, row.role, now + 7 * 86400, now],
+    const sessionInserted = await insertIfBelowCap(
+      db,
+      {
+        sql: `INSERT INTO auth_sessions (session_sha256, member_id, role, expires_at, created_at)
+              SELECT ?, ?, ?, ?, ?
+              WHERE (SELECT COUNT(*) FROM auth_sessions WHERE expires_at > ?) < 20`,
+        params: [sessHash, row.member_id, row.role, now + 7 * 86400, now, now],
+      },
+      { sql: `SELECT 1 AS ok FROM auth_sessions WHERE session_sha256 = ?`, params: [sessHash] },
     );
+    if (!sessionInserted) return c.json({ error: 'too many active sessions' }, 429);
 
     setCookie(c, 'agyfd_session', sessionToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: publicOrigin !== null ? publicOrigin.startsWith('https:') : new URL(c.req.url).protocol === 'https:',
+      secure: publicOrigin !== null
+        ? publicOrigin.startsWith('https:')
+        : Boolean(opts.clientIp && c.req.header('X-Forwarded-Proto') === 'https'),
       maxAge: 7 * 86400,
       path: '/',
     });
@@ -818,15 +1154,23 @@ export function createApp(opts: ServerAppOptions): Hono {
     const now = Math.floor(Date.now() / 1000);
     const sessionToken = randomTokenHex(32);
     const sessHash = await sha256Hex(sessionToken);
-    await db.execute(
-      `INSERT INTO auth_sessions (session_sha256, member_id, role, expires_at, created_at)
-       VALUES (?, NULL, 'admin', ?, ?)`,
-      [sessHash, now + 7 * 86400, now],
+    const sessionInserted = await insertIfBelowCap(
+      db,
+      {
+        sql: `INSERT INTO auth_sessions (session_sha256, member_id, role, expires_at, created_at)
+              SELECT ?, NULL, 'admin', ?, ?
+              WHERE (SELECT COUNT(*) FROM auth_sessions WHERE expires_at > ?) < 20`,
+        params: [sessHash, now + 7 * 86400, now, now],
+      },
+      { sql: `SELECT 1 AS ok FROM auth_sessions WHERE session_sha256 = ?`, params: [sessHash] },
     );
+    if (!sessionInserted) return c.json({ error: 'too many active sessions' }, 429);
     setCookie(c, 'agyfd_session', sessionToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: publicOrigin !== null ? publicOrigin.startsWith('https:') : new URL(c.req.url).protocol === 'https:',
+      secure: publicOrigin !== null
+        ? publicOrigin.startsWith('https:')
+        : Boolean(opts.clientIp && c.req.header('X-Forwarded-Proto') === 'https'),
       maxAge: 7 * 86400,
       path: '/',
     });
@@ -950,12 +1294,12 @@ export function createApp(opts: ServerAppOptions): Hono {
       input_tokens: number;
     }>(
       `SELECT d.member_id,
-              COALESCE(SUM(u.computed_cost_micro_usd), 0) AS raw_cost,
-              COALESCE(SUM(u.computed_cost_micro_usd * COALESCE(p.pool_weight_multiplier, 1.0)), 0) AS weighted_cost,
-              COALESCE(SUM(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.thinking_tokens + u.output_tokens), 0) AS total_tokens,
-              COALESCE(SUM(u.turn_count), 0) AS turn_count,
-              COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens,
-              COALESCE(SUM(u.input_tokens), 0) AS input_tokens
+              COALESCE(TOTAL(u.computed_cost_micro_usd), 0) AS raw_cost,
+              COALESCE(${WEIGHTED_USAGE_AGGREGATE_SQL}, 0) AS weighted_cost,
+              COALESCE(SUM(CAST(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.thinking_tokens + u.output_tokens AS REAL)), 0) AS total_tokens,
+              COALESCE(SUM(CAST(u.turn_count AS REAL)), 0) AS turn_count,
+              COALESCE(SUM(CAST(u.cache_read_tokens AS REAL)), 0) AS cache_read_tokens,
+              COALESCE(SUM(CAST(u.input_tokens AS REAL)), 0) AS input_tokens
        FROM usage_buckets_15m u
        JOIN devices d ON d.id = u.device_id
        ${LATEST_PRICING_JOIN_SQL}
@@ -1058,92 +1402,94 @@ export function createApp(opts: ServerAppOptions): Hono {
     const days = Math.min(90, Math.max(1, parseInt(c.req.query('days') ?? '7', 10) || 7));
     const since = Math.floor(Date.now() / 1000) - days * 86400;
 
-    const rawBuckets = await db.query<{
-      bucket_15m: number;
-      model_id: string;
-      turn_count: number;
+    const sinceDay = Math.floor(since / 86400);
+    const totalTokExpr =
+      'u.input_tokens + u.cache_write_tokens + u.cache_read_tokens + u.thinking_tokens + u.output_tokens';
+    // SQL GROUP BY instead of loading the entire 90-day window into JS. UTC date/hour
+    // binning matches the previous `new Date(bucket_15m*1000).toISOString()` behavior
+    // (86400 and 3600 divide exactly into 900-second buckets).
+    const dailyRows = await db.query<{
+      day: number;
       input_tokens: number;
       cache_write_tokens: number;
       cache_read_tokens: number;
-      thinking_tokens: number;
-      output_tokens: number;
-      computed_cost_micro_usd: number;
-      pricing_status: string;
-      pool_id: string | null;
-      weight: number | null;
+      thinking_output_tokens: number;
+      cost_micro_usd: number;
     }>(
-      `SELECT u.bucket_15m, u.model_id, u.turn_count,
-              u.input_tokens, u.cache_write_tokens, u.cache_read_tokens,
-              u.thinking_tokens, u.output_tokens, u.computed_cost_micro_usd,
-              u.pricing_status, p.pool_id, p.pool_weight_multiplier AS weight
+      `SELECT u.bucket_15m / 86400 AS day,
+              COALESCE(SUM(CAST(u.input_tokens AS REAL)), 0) AS input_tokens,
+              COALESCE(SUM(CAST(u.cache_write_tokens AS REAL)), 0) AS cache_write_tokens,
+              COALESCE(SUM(CAST(u.cache_read_tokens AS REAL)), 0) AS cache_read_tokens,
+              COALESCE(SUM(CAST(u.thinking_tokens + u.output_tokens AS REAL)), 0) AS thinking_output_tokens,
+              COALESCE(TOTAL(u.computed_cost_micro_usd), 0) AS cost_micro_usd
+       FROM usage_buckets_15m u
+       WHERE u.bucket_15m >= ?
+       GROUP BY day ORDER BY day ASC`,
+      [since],
+    );
+    const modelRows = await db.query<{
+      model_id: string;
+      pool_id: string | null;
+      turns: number;
+      total_tokens: number;
+      cost_micro_usd: number;
+      weighted_cost_micro_usd: number;
+      has_unpriced: number;
+    }>(
+      `SELECT u.model_id,
+              MAX(p.pool_id) AS pool_id,
+              COALESCE(SUM(CAST(u.turn_count AS REAL)), 0) AS turns,
+              COALESCE(SUM(CAST(${totalTokExpr} AS REAL)), 0) AS total_tokens,
+              COALESCE(TOTAL(u.computed_cost_micro_usd), 0) AS cost_micro_usd,
+              COALESCE(${WEIGHTED_USAGE_AGGREGATE_SQL}, 0) AS weighted_cost_micro_usd,
+              MAX(CASE WHEN u.pricing_status = 'unpriced' THEN 1 ELSE 0 END) AS has_unpriced
        FROM usage_buckets_15m u
        ${LATEST_PRICING_JOIN_SQL}
-       WHERE u.bucket_15m >= ?`,
+       WHERE u.bucket_15m >= ? AND p.pool_id IS NOT NULL
+       GROUP BY u.model_id`,
+      [since],
+    );
+    const hourRows = await db.query<{ hour: number; tokens: number }>(
+      `SELECT (u.bucket_15m % 86400) / 3600 AS hour,
+              COALESCE(SUM(CAST(${totalTokExpr} AS REAL)), 0) AS tokens
+       FROM usage_buckets_15m u
+       WHERE u.bucket_15m >= ?
+       GROUP BY hour`,
       [since],
     );
 
-    const dailyMap = new Map<
-      string,
-      { isoDate: string; label: string; input_tokens: number; cache_write_tokens: number; cache_read_tokens: number; thinking_output_tokens: number; cost_usd: number }
-    >();
-    const modelMap = new Map<
-      string,
-      { model_id: string; pool_id: string; turns: number; total_tokens: number; cost_usd: number; weighted_cost_usd: number; pricing_status: string }
-    >();
-    const hourBins = new Array<number>(24).fill(0);
-
-    for (const r of rawBuckets) {
-      const dt = new Date(r.bucket_15m * 1000);
-      const isoDate = dt.toISOString().slice(0, 10);
-      const label = isoDate.slice(5);
-      const d = dailyMap.get(isoDate) ?? {
-        isoDate,
-        label,
-        input_tokens: 0,
-        cache_write_tokens: 0,
-        cache_read_tokens: 0,
-        thinking_output_tokens: 0,
-        cost_usd: 0,
-      };
-      d.input_tokens += r.input_tokens;
-      d.cache_write_tokens += r.cache_write_tokens;
-      d.cache_read_tokens += r.cache_read_tokens;
-      d.thinking_output_tokens += r.thinking_tokens + r.output_tokens;
-      d.cost_usd += r.computed_cost_micro_usd / 1_000_000;
-      dailyMap.set(isoDate, d);
-
-      const totalTok =
-        r.input_tokens + r.cache_write_tokens + r.cache_read_tokens + r.thinking_tokens + r.output_tokens;
-      hourBins[dt.getUTCHours()] += totalTok;
-
-      const m = modelMap.get(r.model_id) ?? {
+    const daily = dailyRows
+      .filter((r) => r.day >= sinceDay)
+      .map((r) => {
+        const isoDate = new Date(r.day * 86400 * 1000).toISOString().slice(0, 10);
+        return {
+          label: isoDate.slice(5),
+          input_tokens: r.input_tokens,
+          cache_write_tokens: r.cache_write_tokens,
+          cache_read_tokens: r.cache_read_tokens,
+          thinking_output_tokens: r.thinking_output_tokens,
+          cost_usd: Number((r.cost_micro_usd / 1_000_000).toFixed(2)),
+        };
+      });
+    const model_rank = modelRows
+      .map((r) => ({
         model_id: r.model_id,
         pool_id: r.pool_id ?? 'gemini',
-        turns: 0,
-        total_tokens: 0,
-        cost_usd: 0,
-        weighted_cost_usd: 0,
-        pricing_status: r.pricing_status,
-      };
-      m.turns += r.turn_count;
-      m.total_tokens += totalTok;
-      m.cost_usd += r.computed_cost_micro_usd / 1_000_000;
-      m.weighted_cost_usd += (r.computed_cost_micro_usd / 1_000_000) * (r.weight ?? 1);
-      if (r.pricing_status === 'unpriced') m.pricing_status = 'unpriced';
-      modelMap.set(r.model_id, m);
+        turns: r.turns,
+        total_tokens: r.total_tokens,
+        cost_usd: Number((r.cost_micro_usd / 1_000_000).toFixed(2)),
+        weighted_cost_usd: Number((r.weighted_cost_micro_usd / 1_000_000).toFixed(2)),
+        pricing_status: r.has_unpriced === 1 ? 'unpriced' : 'priced',
+      }))
+      .sort((a, b) => b.weighted_cost_usd - a.weighted_cost_usd);
+    const hourBins = new Array<number>(24).fill(0);
+    for (const r of hourRows) {
+      if (r.hour >= 0 && r.hour < 24) hourBins[r.hour] = r.tokens;
     }
 
     return c.json({
-      daily: [...dailyMap.values()]
-        .sort((a, b) => a.isoDate.localeCompare(b.isoDate))
-        .map(({ isoDate: _iso, ...d }) => ({ ...d, cost_usd: Number(d.cost_usd.toFixed(2)) })),
-      model_rank: [...modelMap.values()]
-        .sort((a, b) => b.weighted_cost_usd - a.weighted_cost_usd)
-        .map((m) => ({
-          ...m,
-          cost_usd: Number(m.cost_usd.toFixed(2)),
-          weighted_cost_usd: Number(m.weighted_cost_usd.toFixed(2)),
-        })),
+      daily,
+      model_rank,
       heatmap: hourBins.map((tokens, hour) => ({ hour, tokens })),
     });
   });
@@ -1171,8 +1517,8 @@ export function createApp(opts: ServerAppOptions): Hono {
 
     const rules = await db.query(`SELECT * FROM pricing_rules ORDER BY model_id ASC, effective_from DESC`);
     const unpriced = await db.query(
-      `SELECT model_id, SUM(turn_count) AS turns,
-              SUM(input_tokens + cache_write_tokens + cache_read_tokens + thinking_tokens + output_tokens) AS total_tokens
+      `SELECT model_id, COALESCE(SUM(CAST(turn_count AS REAL)), 0) AS turns,
+              COALESCE(SUM(CAST(input_tokens + cache_write_tokens + cache_read_tokens + thinking_tokens + output_tokens AS REAL)), 0) AS total_tokens
        FROM usage_buckets_15m
        WHERE pricing_status = 'unpriced'
        GROUP BY model_id`,
@@ -1208,12 +1554,19 @@ export function createApp(opts: ServerAppOptions): Hono {
     const now = Math.floor(Date.now() / 1000);
     const code = randomTokenHex(12);
     const hash = await sha256Hex(code);
-    await db.execute(
-      `INSERT INTO invites (code_sha256, member_id, created_by, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [hash, auth.member_id, auth.member_id, now + 900, now],
+    const inviteInserted = await insertIfBelowCap(
+      db,
+      {
+        sql: `INSERT INTO invites (code_sha256, member_id, created_by, expires_at, created_at)
+              SELECT ?, ?, ?, ?, ?
+              WHERE (SELECT COUNT(*) FROM invites WHERE used_at IS NULL AND expires_at >= ?) < 20`,
+        params: [hash, auth.member_id, auth.member_id, now + 900, now, now],
+      },
+      { sql: `SELECT 1 AS ok FROM invites WHERE code_sha256 = ?`, params: [hash] },
     );
-    const origin = (publicOrigin ?? new URL(c.req.url).origin).replace(/\/$/, '');
+    if (!inviteInserted) return c.json({ error: 'too many active invites' }, 429);
+    const origin = requireOrigin(c);
+    if (!origin) return c.json({ error: 'PUBLIC_BASE_URL must be configured for invites' }, 503);
     return c.json({
       invite_code: code,
       join_uri: `agyfd://join?server=${encodeURIComponent(origin)}&code=${code}`,
@@ -1230,6 +1583,12 @@ export function createApp(opts: ServerAppOptions): Hono {
     await next();
   });
 
+  // Admin escape hatch: revoke every web session (including admin sessions) at once.
+  app.post('/api/v1/admin/sessions/revoke-all', async (c) => {
+    await db.execute(`DELETE FROM auth_sessions`);
+    return c.json({ ok: true });
+  });
+
   app.post('/api/v1/admin/invites', async (c) => {
     const body = await c.req.json<{
       member_id?: string;
@@ -1241,15 +1600,17 @@ export function createApp(opts: ServerAppOptions): Hono {
     }>();
     const now = Math.floor(Date.now() / 1000);
 
-    let memberId = body.member_id;
+    let memberId = nonEmptyString(body.member_id, 64) || undefined;
     if (!memberId) {
-      if (!body.display_name || !body.email) {
+      const displayName = nonEmptyString(body.display_name, 64);
+      const email = nonEmptyString(body.email, 256);
+      if (!displayName || !email) {
         return c.json({ error: 'display_name and email are required when creating a new member' }, 400);
       }
       const saltRow = await db.queryOne<{ value: string }>(
         `SELECT value FROM system_settings WHERE key = 'family_salt'`,
       );
-      const emailHmac = await emailHmacHex(saltRow?.value ?? '', body.email);
+      const emailHmac = await emailHmacHex(saltRow?.value ?? '', email);
       const existing = await db.queryOne<{ id: string; status: string }>(
         `SELECT id, status FROM members WHERE email_hmac = ?`,
         [emailHmac],
@@ -1260,32 +1621,48 @@ export function createApp(opts: ServerAppOptions): Hono {
         }
         memberId = existing.id;
       } else {
+        const fairShare = clampPct(body.fair_share_pct, 16.67);
+        const hardCap = Math.max(fairShare, clampPct(body.hard_cap_pct, 30.0));
         memberId = `mem_${randomTokenHex(6)}`;
         await db.execute(
           `INSERT INTO members (id, display_name, email_hmac, role, fair_share_pct, hard_cap_pct, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [
             memberId,
-            body.display_name.trim(),
+            displayName,
             emailHmac,
             body.role === 'admin' ? 'admin' : 'member',
-            body.fair_share_pct ?? 16.67,
-            body.hard_cap_pct ?? 30.0,
+            fairShare,
+            hardCap,
             now,
           ],
         );
       }
     }
 
+    if (memberId) {
+      const memberExists = await db.queryOne<{ id: string }>(
+        `SELECT id FROM members WHERE id = ? AND status != 'revoked'`,
+        [memberId],
+      );
+      if (!memberExists) return c.json({ error: 'member not found or revoked' }, 400);
+    }
     const code = randomTokenHex(12);
     const codeHash = await sha256Hex(code);
-    await db.execute(
-      `INSERT INTO invites (code_sha256, member_id, created_by, expires_at, created_at)
-       VALUES (?, ?, 'admin', ?, ?)`,
-      [codeHash, memberId, now + 900, now],
+    const inviteInserted = await insertIfBelowCap(
+      db,
+      {
+        sql: `INSERT INTO invites (code_sha256, member_id, created_by, expires_at, created_at)
+              SELECT ?, ?, 'admin', ?, ?
+              WHERE (SELECT COUNT(*) FROM invites WHERE used_at IS NULL AND expires_at >= ?) < 20`,
+        params: [codeHash, memberId, now + 900, now, now],
+      },
+      { sql: `SELECT 1 AS ok FROM invites WHERE code_sha256 = ?`, params: [codeHash] },
     );
+    if (!inviteInserted) return c.json({ error: 'too many active invites' }, 429);
 
-    const origin = (publicOrigin ?? new URL(c.req.url).origin).replace(/\/$/, '');
+    const origin = requireOrigin(c);
+    if (!origin) return c.json({ error: 'PUBLIC_BASE_URL must be configured for invites' }, 503);
     const joinUri = `agyfd://join?server=${encodeURIComponent(origin)}&code=${code}`;
     return c.json({
       member_id: memberId,
@@ -1309,11 +1686,11 @@ export function createApp(opts: ServerAppOptions): Hono {
     const params: unknown[] = [];
     if (typeof body.fair_share_pct === 'number' && Number.isFinite(body.fair_share_pct)) {
       sets.push('fair_share_pct = ?');
-      params.push(Math.max(0, Math.min(100, body.fair_share_pct)));
+      params.push(clampPct(body.fair_share_pct, 16.67));
     }
     if (typeof body.hard_cap_pct === 'number' && Number.isFinite(body.hard_cap_pct)) {
       sets.push('hard_cap_pct = ?');
-      params.push(Math.max(0, Math.min(100, body.hard_cap_pct)));
+      params.push(clampPct(body.hard_cap_pct, 30.0));
     }
     if (body.status && ['active', 'paused', 'revoked'].includes(body.status)) {
       sets.push('status = ?');
@@ -1343,8 +1720,12 @@ export function createApp(opts: ServerAppOptions): Hono {
   app.post('/api/v1/admin/devices/:id/command', async (c) => {
     const id = c.req.param('id');
     const body = await c.req.json<{ command: string }>();
+    const command = nonEmptyString(body.command, 64);
+    if (!['force_rescan', ''].includes(command)) {
+      return c.json({ error: 'unsupported pending command' }, 400);
+    }
     await db.execute(`UPDATE devices SET pending_command = ? WHERE id = ?`, [
-      body.command ?? 'force_rescan',
+      command || 'force_rescan',
       id,
     ]);
     return c.json({ ok: true, note: 'command queued for next device sync/heartbeat' });
@@ -1366,7 +1747,8 @@ export function createApp(opts: ServerAppOptions): Hono {
       pool_weight_multiplier?: number;
       source_note?: string;
     }>();
-    if (!body.model_id || !body.model_id.trim()) return c.json({ error: 'model_id is required' }, 400);
+    const modelId = safeIdentifier(body.model_id, 128);
+    if (!modelId) return c.json({ error: 'model_id is required' }, 400);
     const nums = [
       body.input_per_m_usd,
       body.cache_write_per_m_usd,
@@ -1389,17 +1771,30 @@ export function createApp(opts: ServerAppOptions): Hono {
       return c.json({ error: 'pricing rates are unrealistically large' }, 400);
     }
     const mult = body.pool_weight_multiplier ?? 1.0;
-    if (!Number.isFinite(mult) || mult <= 0 || mult > 100) {
-      return c.json({ error: 'pool_weight_multiplier must be positive and <= 100' }, 400);
+    if (typeof mult !== 'number' || !Number.isFinite(mult) || mult < 0.01 || mult > 100) {
+      return c.json({ error: 'pool_weight_multiplier must be between 0.01 and 100' }, 400);
     }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (body.effective_from !== undefined) {
+      if (
+        typeof body.effective_from !== 'number' || !Number.isFinite(body.effective_from) ||
+        body.effective_from < 0 || body.effective_from > nowSec + 86400
+      ) {
+        return c.json({ error: 'effective_from must be a past or near-future unix timestamp' }, 400);
+      }
+    }
+    // The web pricing form echoes the edited rule's effective_from; never silently write the
+    // (model_id, 0) baseline version when editing a versioned rule.
     const effectiveFrom =
       typeof body.effective_from === 'number' && Number.isFinite(body.effective_from)
-        && body.effective_from >= 0 && body.effective_from <= Math.floor(Date.now() / 1000)
         ? Math.floor(body.effective_from)
         : 0;
 
-    const toMicro = (usd: number) => Math.round(usd * 1_000_000);
-    const modelId = body.model_id.trim().slice(0, 128);
+    const derived = deriveGt200kRates(
+      body.input_per_m_usd, body.cache_write_per_m_usd,
+      body.cache_read_per_m_usd, body.output_per_m_usd,
+    );
+    const toMicro = usdPerMillionToMicro;
     await db.execute(
       `INSERT INTO pricing_rules (
         model_id, effective_from, pool_id,
@@ -1429,12 +1824,12 @@ export function createApp(opts: ServerAppOptions): Hono {
         toMicro(body.cache_write_per_m_usd),
         toMicro(body.cache_read_per_m_usd),
         toMicro(body.output_per_m_usd),
-        toMicro(body.input_gt200k_per_m_usd ?? body.input_per_m_usd * 2),
-        toMicro(body.cache_write_gt200k_per_m_usd ?? body.cache_write_per_m_usd * 2),
-        toMicro(body.cache_read_gt200k_per_m_usd ?? body.cache_read_per_m_usd * 2),
-        toMicro(body.output_gt200k_per_m_usd ?? body.output_per_m_usd * 1.5),
+        toMicro(body.input_gt200k_per_m_usd ?? derived.input_gt200k),
+        toMicro(body.cache_write_gt200k_per_m_usd ?? derived.cache_write_gt200k),
+        toMicro(body.cache_read_gt200k_per_m_usd ?? derived.cache_read_gt200k),
+        toMicro(body.output_gt200k_per_m_usd ?? derived.output_gt200k),
         mult,
-        body.source_note ?? 'Updated by admin',
+        nonEmptyString(body.source_note, 256) || 'Updated by admin',
       ],
     );
 
@@ -1461,6 +1856,7 @@ export function createApp(opts: ServerAppOptions): Hono {
     };
     const rejected: string[] = [];
     for (const [k, v] of Object.entries(body)) {
+      // The schema-version marker is read-only metadata introduced by the migration runner.
       if (!(k in allowed) || typeof v !== 'string') continue;
       if (!validators[k](v)) {
         rejected.push(k);
@@ -1484,14 +1880,19 @@ export function createApp(opts: ServerAppOptions): Hono {
 
   app.post('/api/v1/admin/guardrail/waive', async (c) => {
     const body = await c.req.json<{ member_id: string; hours?: number }>();
+    const memberId = nonEmptyString(body.member_id, 64);
+    if (!memberId) return c.json({ error: 'member_id is required' }, 400);
+    if (body.hours !== undefined && (typeof body.hours !== 'number' || !Number.isFinite(body.hours))) {
+      return c.json({ error: 'hours must be a finite number' }, 400);
+    }
+    const memberExists = await db.queryOne<{ id: string }>(`SELECT id FROM members WHERE id = ?`, [memberId]);
+    if (!memberExists) return c.json({ error: 'member not found' }, 400);
     const now = Math.floor(Date.now() / 1000);
-    const hours = typeof body.hours === 'number' && Number.isFinite(body.hours)
-      ? Math.min(72, Math.max(1, body.hours))
-      : 6;
+    const hours = Math.round(Math.min(72, Math.max(1, body.hours ?? 6)));
     await db.execute(
       `INSERT INTO guardrail_overrides (member_id, override_type, expires_at, created_by, created_at)
        VALUES (?, 'admin_waiver', ?, 'admin', ?)`,
-      [body.member_id, now + hours * 3600, now],
+      [memberId, now + hours * 3600, now],
     );
     return c.json({ ok: true, expires_at: now + hours * 3600 });
   });
@@ -1508,29 +1909,124 @@ export function createApp(opts: ServerAppOptions): Hono {
     if (!validProviders.has(body.provider)) {
       return c.json({ error: 'unsupported alert provider' }, 400);
     }
-    if (!body.name?.trim()) {
+    const name = nonEmptyString(body.name, 64);
+    if (!name) {
       return c.json({ error: 'alert name is required' }, 400);
     }
-    const checked = validateWebhookUrl(body.webhook_url ?? '');
+    const checked = validateWebhookUrl(body.webhook_url ?? '', body.provider);
     if (!checked.ok) {
       return c.json({ error: checked.error }, 400);
     }
+    if (body.low_quota_threshold_pct !== undefined &&
+        (typeof body.low_quota_threshold_pct !== 'number' || !Number.isFinite(body.low_quota_threshold_pct))) {
+      return c.json({ error: 'low_quota_threshold_pct must be a finite number' }, 400);
+    }
     const id = `alrt_${randomTokenHex(6)}`;
     const now = Math.floor(Date.now() / 1000);
+    const cfgCount = await db.queryOne<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM alert_configs`);
+    if ((cfgCount?.cnt ?? 0) >= 20) return c.json({ error: 'too many alert configs (max 20)' }, 400);
     await db.execute(
       `INSERT INTO alert_configs (id, provider, name, webhook_url, secret, low_quota_threshold_pct, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         body.provider,
-        body.name.trim().slice(0, 64),
+        name,
         checked.url,
-        body.secret?.trim() || null,
-        Math.max(1, Math.min(99, Number(body.low_quota_threshold_pct ?? 20) || 20)),
+        nonEmptyString(body.secret, 256) || null,
+        Math.max(1, Math.min(99, Math.round(body.low_quota_threshold_pct ?? 20))),
         now,
       ],
     );
     return c.json({ ok: true, id });
+  });
+
+  /**
+   * Admin reconfiguration of an existing alert channel. Strictly allowlisted fields only:
+   * `provider`/`id`/`created_at` are immutable and can never be injected through the body.
+   * A changed (or even unchanged) webhook URL is always revalidated against the *stored*
+   * provider so a legacy/SSRF-looking URL cannot be persisted by editing another field.
+   */
+  app.patch('/api/v1/admin/alerts/:id', async (c) => {
+    const id = c.req.param('id');
+    const cfg = await db.queryOne<AlertConfigRow>(`SELECT * FROM alert_configs WHERE id = ?`, [id]);
+    if (!cfg) return c.json({ error: 'alert config not found' }, 404);
+
+    const body = await c.req.json<Record<string, unknown>>();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'invalid JSON body' }, 400);
+    }
+    const raw = body as {
+      name?: unknown;
+      webhook_url?: unknown;
+      secret?: unknown;
+      enabled?: unknown;
+      notify_low_quota?: unknown;
+      notify_ghost_drop?: unknown;
+      notify_daily_report?: unknown;
+      low_quota_threshold_pct?: unknown;
+    };
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const bad = (error: string) => c.json({ error }, 400);
+
+    if (raw.name !== undefined) {
+      const name = nonEmptyString(raw.name, 64);
+      if (!name) return bad('alert name must be a non-empty string');
+      sets.push('name = ?');
+      params.push(name);
+    }
+    let checkedUrl: string | null = null;
+    if (raw.webhook_url !== undefined) {
+      if (typeof raw.webhook_url !== 'string') return bad('webhook_url must be a string');
+      const checked = validateWebhookUrl(raw.webhook_url, cfg.provider);
+      if (!checked.ok) return bad(checked.error);
+      checkedUrl = checked.url;
+      sets.push('webhook_url = ?');
+      params.push(checkedUrl);
+    } else {
+      // Guard against a stored URL that predates the hostname allowlist (or was inserted
+      // directly into the DB): never let any PATCH "bless" an invalid outbound target.
+      const checked = validateWebhookUrl(cfg.webhook_url, cfg.provider);
+      if (!checked.ok) return bad(checked.error);
+      checkedUrl = checked.url;
+    }
+    if (raw.secret !== undefined) {
+      if (raw.secret !== null && typeof raw.secret !== 'string') return bad('secret must be a string or null');
+      sets.push('secret = ?');
+      params.push(nonEmptyString(raw.secret, 256) || null);
+    }
+    for (const [key, field] of [
+      ['enabled', 'enabled'],
+      ['notify_low_quota', 'notify_low_quota'],
+      ['notify_ghost_drop', 'notify_ghost_drop'],
+      ['notify_daily_report', 'notify_daily_report'],
+    ] as const) {
+      const value = raw[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'boolean' && value !== 0 && value !== 1) {
+        return bad(`${field} must be a boolean`);
+      }
+      sets.push(`${field} = ?`);
+      params.push(value ? 1 : 0);
+    }
+    if (raw.low_quota_threshold_pct !== undefined) {
+      const value = raw.low_quota_threshold_pct;
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return bad('low_quota_threshold_pct must be a finite number');
+      }
+      sets.push('low_quota_threshold_pct = ?');
+      params.push(Math.max(1, Math.min(99, Math.round(value))));
+    }
+    if (sets.length === 0) return c.json({ error: 'no valid fields to update' }, 400);
+    // If no explicit URL was supplied, normalize the stored one to its canonical form.
+    if (raw.webhook_url === undefined && checkedUrl !== null && checkedUrl !== cfg.webhook_url) {
+      sets.push('webhook_url = ?');
+      params.push(checkedUrl);
+    }
+    params.push(id);
+    await db.execute(`UPDATE alert_configs SET ${sets.join(', ')} WHERE id = ?`, params);
+    return c.json({ ok: true });
   });
 
   app.delete('/api/v1/admin/alerts/:id', async (c) => {
@@ -1557,13 +2053,29 @@ export function createApp(opts: ServerAppOptions): Hono {
     return c.json(result);
   });
 
+  // Honest diagnostic snapshot: a PARTIAL, non-restorable export (4 of 16 tables, family_salt
+  // excluded). Kept under the legacy /backup path for UI compatibility.
   app.get('/api/v1/admin/backup', async (c) => {
     const members = await db.query(`SELECT * FROM members`);
     const pricing = await db.query(`SELECT * FROM pricing_rules`);
     const buckets = await db.query(`SELECT * FROM usage_buckets_15m ORDER BY bucket_15m DESC LIMIT 5000`);
     const settings = await db.query(`SELECT key, value FROM system_settings WHERE key != 'family_salt'`);
+    const totalRow = await db.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM usage_buckets_15m`,
+    );
+    const versionRow = await db.queryOne<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = 'schema_version'`,
+    );
+    const totalBuckets = totalRow?.cnt ?? 0;
     return c.json({
+      kind: 'diagnostic_snapshot',
+      restorable: false,
+      note: 'Partial diagnostic export only; not a backup and not importable.',
       exported_at: Math.floor(Date.now() / 1000),
+      exported_tables: ['members', 'pricing_rules', 'usage_buckets_15m', 'system_settings'],
+      truncated: totalBuckets > buckets.length,
+      total_buckets: totalBuckets,
+      schema_version: versionRow?.value ?? '0',
       members,
       pricing,
       buckets,
@@ -1580,7 +2092,8 @@ export function createApp(opts: ServerAppOptions): Hono {
  * - Prunes old quota_snapshots beyond retention window & expired invites/tickets
  */
 export async function runScheduledMaintenance(db: SqlDriver): Promise<void> {
-  await initializeSchema(db);
+  // Schema initialization is versioned and runs behind the /api/* ensureSchema middleware;
+  // never replay migrations on the 15-minute cron.
   await runCalibrationAndAudit(db);
   await checkAndSendDailyReport(db);
 
@@ -1599,5 +2112,10 @@ export async function runScheduledMaintenance(db: SqlDriver): Promise<void> {
     { sql: `DELETE FROM guardrail_overrides WHERE expires_at < ?`, params: [now - 86400] },
     { sql: `DELETE FROM alert_deliveries WHERE sent_at < ?`, params: [now - 30 * 86400] },
     { sql: `DELETE FROM audit_events WHERE created_at < ?`, params: [now - 90 * 86400] },
+    { sql: `DELETE FROM session_odometers WHERE last_seen_at < ?`, params: [now - 90 * 86400] },
+    {
+      sql: `DELETE FROM usage_buckets_15m WHERE bucket_15m < ?`,
+      params: [now - Math.max(90, retDays) * 86400],
+    },
   ]);
 }

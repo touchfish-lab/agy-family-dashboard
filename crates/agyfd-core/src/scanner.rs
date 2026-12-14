@@ -47,8 +47,18 @@ pub struct ScanSummary {
     pub health: ParserHealth,
 }
 
-/// Discovers candidate Antigravity conversation `.db` files under `root` and `extra_roots`.
-pub fn discover_conversation_dbs(root: &Path, extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+/// Outcome of discovering candidate `.db` files, including directory-level read failures.
+#[derive(Debug, Default)]
+pub struct DiscoveryOutcome {
+    pub paths: Vec<PathBuf>,
+    /// `read_dir` / entry errors. Missing directories are excluded: not every client variant is
+    /// installed, so "no such directory" is normal and must not be reported as parser drift.
+    pub errors: Vec<(PathBuf, std::io::Error)>,
+}
+
+/// Discovers candidate Antigravity conversation `.db` files under `root` and `extra_roots`,
+/// reporting `read_dir` failures instead of silently swallowing them.
+pub fn discover_conversation_dbs_outcome(root: &Path, extra_roots: &[PathBuf]) -> DiscoveryOutcome {
     let mut dirs_to_scan: Vec<PathBuf> = SUBDIRS.iter().map(|sub| root.join(sub)).collect();
     for extra in extra_roots {
         if extra.ends_with("conversations") {
@@ -62,13 +72,25 @@ pub fn discover_conversation_dbs(root: &Path, extra_roots: &[PathBuf]) -> Vec<Pa
     }
 
     let mut seen = BTreeSet::new();
-    let mut found = Vec::new();
+    let mut outcome = DiscoveryOutcome::default();
 
     for dir in dirs_to_scan {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                outcome.errors.push((dir, e));
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    outcome.errors.push((dir.clone(), e));
+                    continue;
+                }
+            };
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -87,12 +109,17 @@ pub fn discover_conversation_dbs(root: &Path, extra_roots: &[PathBuf]) -> Vec<Pa
             }
             let canonical = fs::canonicalize(&path).unwrap_or(path);
             if seen.insert(canonical.clone()) {
-                found.push(canonical);
+                outcome.paths.push(canonical);
             }
         }
     }
 
-    found
+    outcome
+}
+
+/// Backwards-compatible path list; use [`discover_conversation_dbs_outcome`] when errors matter.
+pub fn discover_conversation_dbs(root: &Path, extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    discover_conversation_dbs_outcome(root, extra_roots).paths
 }
 
 /// Computes a cross-platform incremental fingerprint for a `.db` file and its optional `-wal` sidecar.
@@ -100,13 +127,19 @@ pub fn compute_fingerprint(db_path: &Path) -> Result<FileFingerprint> {
     let meta = fs::metadata(db_path)
         .with_context(|| format!("failed to stat db {}", db_path.display()))?;
     let db_size = meta.len();
-    let db_mtime_ns = mtime_ns(&meta);
+    // A clock error (mtime before UNIX_EPOCH or unsupported platform time) must not silently
+    // degrade to 0: that would make the fingerprint look unchanged after a real write.
+    let db_mtime_ns = mtime_ns(&meta)?;
     let inode = platform_inode(&meta);
 
     let wal_path = sidecar_path(db_path, "-wal");
     let (wal_size, wal_mtime_ns) = match fs::metadata(&wal_path) {
-        Ok(wm) => (wm.len(), mtime_ns(&wm)),
-        Err(_) => (0, 0),
+        Ok(wm) => (wm.len(), mtime_ns(&wm)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, 0),
+        // An existing but unreadable `-wal` must never be reported as "no WAL".
+        Err(e) => {
+            return Err(e).with_context(|| format!("failed to stat wal {}", wal_path.display()));
+        }
     };
 
     Ok(FileFingerprint {
@@ -119,12 +152,17 @@ pub fn compute_fingerprint(db_path: &Path) -> Result<FileFingerprint> {
     })
 }
 
-fn mtime_ns(meta: &fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+/// Nanoseconds since UNIX_EPOCH, saturating at i64::MAX. Returns an error when the platform
+/// cannot report a modification time or the clock is before the epoch, so a fingerprint is
+/// never silently computed with `mtime_ns = 0`.
+fn mtime_ns(meta: &fs::Metadata) -> Result<i64> {
+    let modified = meta
+        .modified()
+        .context("filesystem did not report a modification time")?;
+    let duration = modified
+        .duration_since(UNIX_EPOCH)
+        .context("modification time is before UNIX_EPOCH")?;
+    Ok(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
 }
 
 #[cfg(unix)]
@@ -155,14 +193,18 @@ struct SafeReadConn {
 fn open_db_safely(db_path: &Path) -> Result<Option<SafeReadConn>> {
     let wal_path = sidecar_path(db_path, "-wal");
     let shm_path = sidecar_path(db_path, "-shm");
-    let wal_non_empty = fs::metadata(&wal_path).map(|m| m.len() > 0).unwrap_or(false);
+    let wal_non_empty = fs::metadata(&wal_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
 
     // Try direct SQLITE_OPEN_READONLY first.
     let direct_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match Connection::open_with_flags(db_path, direct_flags) {
         Ok(conn) => {
             // Probe sqlite_master to confirm readable without WAL/-shm errors.
-            match conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+            match conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            }) {
                 Ok(_) => {
                     return Ok(Some(SafeReadConn {
                         conn,
@@ -305,34 +347,49 @@ pub fn scan_single_db(
             |r| r.get(0),
         )
         .unwrap_or(false);
-    if has_steps
-        && let Ok(mut stmt) = conn.prepare("SELECT idx, metadata FROM steps")
-        && let Ok(rows) = stmt.query_map([], |row| {
-            let idx: i64 = row.get(0)?;
-            let meta: Option<Vec<u8>> = row.get(1)?;
-            Ok((idx, meta))
-        })
-    {
-        for row in rows.flatten() {
-            step_count += 1;
-            if let Some(meta) = row.1
-                && let Some(ts) = decode_step_metadata_timestamp(&meta)
-            {
-                step_timestamps.insert(row.0, ts);
-            }
-        }
-    }
-
+    let mut parse_errors: u64 = 0;
+    let mut zero_token_turns: u64 = 0;
+    let mut unknown_models = BTreeSet::new();
+    let mut total_tokens: u64 = 0;
     let fallback_cascade_id = db_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_string();
 
-    let mut parse_errors: u64 = 0;
-    let mut zero_token_turns: u64 = 0;
-    let mut unknown_models = BTreeSet::new();
-    let mut total_tokens: u64 = 0;
+    // Every nested decode step is counted: the previous `rows.flatten()` silently dropped
+    // SQLite evaluation errors, so drift never reached `ParserHealth.parse_error_count`.
+    match (has_steps, conn.prepare("SELECT idx, metadata FROM steps")) {
+        (true, Ok(mut stmt)) => match stmt.query_map([], |row| {
+            let idx: i64 = row.get(0)?;
+            let meta: Option<Vec<u8>> = row.get(1)?;
+            Ok((idx, meta))
+        }) {
+            Ok(rows) => {
+                for row in rows {
+                    let Ok((idx, meta)) = row else {
+                        parse_errors += 1;
+                        continue;
+                    };
+                    step_count += 1;
+                    if let Some(meta) = meta {
+                        match decode_step_metadata_timestamp(&meta) {
+                            Ok(Some(ts)) => {
+                                step_timestamps.insert(idx, ts);
+                            }
+                            // Well-formed but timestamp-less step metadata is normal.
+                            Ok(None) => {}
+                            // Protocol drift in steps.metadata must be reported.
+                            Err(_) => parse_errors += 1,
+                        }
+                    }
+                }
+            }
+            Err(_) => parse_errors += 1,
+        },
+        (true, Err(_)) => parse_errors += 1,
+        (false, _) => {}
+    }
 
     let mut stmt = conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")?;
     let rows = stmt.query_map([], |row| {
@@ -350,6 +407,8 @@ pub fn scan_single_db(
         };
         match decode_gen_metadata(&data) {
             Ok(d) => {
+                // Optional nested drift is reported but does not throw away the row's tokens.
+                parse_errors += d.optional_drift_count;
                 if let Some(ref cid) = d.cascade_id {
                     detected_cascade_id = cid.clone();
                 }
@@ -367,17 +426,20 @@ pub fn scan_single_db(
             continue;
         }
 
-        let (model_id, raw_model_id, is_known_model) = resolve_model_id(&decoded, dynamic_model_map);
+        let (model_id, raw_model_id, is_known_model) =
+            resolve_model_id(&decoded, dynamic_model_map);
         if !is_known_model {
             unknown_models.insert(raw_model_id.clone());
         }
 
-        // Timestamp recovery chain:
+        // Timestamp recovery chain (SPEC §3.2):
         // 1. Embedded ChatModel timestamp
         // 2. Step timestamp from `last_step_index`
         // 3. Step timestamp from `gen_metadata.field 2` step_indices
-        // 4. Exact step timestamp at `idx`, nearest step timestamp <= `idx`, or latest step timestamp
-        // Never use file mtime for historical events.
+        // 4. Exact step timestamp at `idx`, then nearest step timestamp <= `idx`
+        // A miss is reported as a parse error and the row is skipped: falling back to the
+        // newest step timestamp (or file mtime) would attribute a historical event to the
+        // current 15m bucket and corrupt calibration.
         let timestamp_sec = decoded
             .timestamp_sec
             .or_else(|| {
@@ -398,11 +460,10 @@ pub fn scan_single_db(
                     .filter(|&(&sidx, _)| sidx <= idx)
                     .max_by_key(|&(&sidx, _)| sidx)
                     .map(|(_, &ts)| ts)
-            })
-            .or_else(|| step_timestamps.values().max().copied());
+            });
 
         let Some(ts) = timestamp_sec else {
-            // Skip records without trustworthy event timestamp rather than corrupting current bucket with file mtime.
+            // Report the recovery miss rather than silently using the newest step time or mtime.
             parse_errors += 1;
             continue;
         };

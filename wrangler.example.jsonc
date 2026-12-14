@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "agy-family-dashboard",
-  "main": "apps/worker/src/index.ts",
+  "main": "apps/worker/dist/index.js",
   "compatibility_date": "2025-04-01",
   "assets": {
     "directory": "apps/web/dist",
@@ -18,6 +18,6 @@
     "crons": ["*/15 * * * *"]
   },
   "vars": {
-    "PUBLIC_BASE_URL": "https://agy-family.example.com"
+    "PUBLIC_BASE_URL": "https://REPLACE_WITH_YOUR_DOMAIN"
   }
 }

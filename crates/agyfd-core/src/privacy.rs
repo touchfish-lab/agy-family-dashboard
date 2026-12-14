@@ -39,7 +39,8 @@ pub fn config_private_file(path: &std::path::Path) {
 }
 
 /// Strict outbound identifier allowlist for any String that leaves the device in JSON.
-/// Blocks prompts, code, workspace paths, raw emails and control characters.
+/// Blocks prompts, code, workspace paths, raw emails and control characters. This is the ONE
+/// implementation shared by the production payload firewall and by CLI probe/parsing code.
 pub fn sanitize_outbound_id(v: &str, max_len: usize) -> String {
     v.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
@@ -51,8 +52,40 @@ pub fn sanitize_outbound_id(v: &str, max_len: usize) -> String {
 pub fn assert_no_canary_leak(serialized: &str, canaries: &[&str]) -> Result<(), String> {
     for &needle in canaries {
         if serialized.contains(needle) {
-            return Err(format!("privacy canary leaked into outbound payload: {needle}"));
+            return Err(format!(
+                "privacy canary leaked into outbound payload: {needle}"
+            ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_outbound_id;
+
+    #[test]
+    fn sanitize_outbound_id_only_allows_safe_identifier_chars() {
+        assert_eq!(sanitize_outbound_id("gemini_weekly", 64), "gemini_weekly");
+        assert_eq!(
+            sanitize_outbound_id("claude-opus-4-6:gt200k", 64),
+            "claude-opus-4-6:gt200k"
+        );
+        assert_eq!(sanitize_outbound_id("v0.1.0_x86_64", 64), "v0.1.0_x86_64");
+        // Paths, emails, prompts, whitespace and control characters never survive.
+        assert_eq!(
+            sanitize_outbound_id("/home/alice/private-repo/secret.rs", 128),
+            "homealiceprivate-reposecret.rs"
+        );
+        assert_eq!(
+            sanitize_outbound_id("alice.secret@example.com", 128),
+            "alice.secretexample.com"
+        );
+        assert_eq!(
+            sanitize_outbound_id("CANARY_PROMPT with spaces\nand\tcontrol\0", 128),
+            "CANARY_PROMPTwithspacesandcontrol"
+        );
+        assert_eq!(sanitize_outbound_id("İ@é", 128), "");
+        assert_eq!(sanitize_outbound_id("abcdef", 3), "abc");
+    }
 }

@@ -1,14 +1,42 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
-import type * as echarts from 'echarts';
-import EChartBox from './components/EChartBox.vue';
-import { apiFetch, formatAgo, formatCountdown, formatTokens } from './api';
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue';
+import type { EChartsCoreOption } from 'echarts/core';
+import { apiFetch, ApiError, formatAgo, formatCountdown, formatTokens, num } from './api';
+import { secretDisplayMs } from './ephemeral';
 
 type TabId = 'overview' | 'members' | 'analytics' | 'audit' | 'pricing' | 'settings' | 'guide';
 
-const lang = ref<'zh' | 'en'>('zh');
+// The chart library is only needed for the analytics tab; keep it out of the entry chunk.
+const EChartBox = defineAsyncComponent(() => import('./components/EChartBox.vue'));
+
+const THEME_KEY = 'agyfd_theme';
+const LANG_KEY = 'agyfd_lang';
+
+function storedPreference(key: string, allowed: readonly string[]): string | null {
+  try {
+    const value = localStorage.getItem(key);
+    return value && allowed.includes(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistPreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private browsing / storage disabled: the in-memory preference still works.
+  }
+}
+
+const lang = ref<'zh' | 'en'>(
+  (storedPreference(LANG_KEY, ['zh', 'en']) ?? 'zh') as 'zh' | 'en',
+);
+const hasStoredTheme = storedPreference(THEME_KEY, ['light', 'dark']) !== null;
 const theme = ref<'light' | 'dark'>(
-  window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+  (storedPreference(THEME_KEY, ['light', 'dark']) ??
+    (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) as
+    'light' | 'dark',
 );
 const activeTab = ref<TabId>('overview');
 const overviewWindow = ref<'5h' | '7d' | '30d'>('7d');
@@ -33,21 +61,97 @@ const inviteShare = ref(16.67);
 const createdInvite = ref<any>(null);
 const selfInvite = ref<any>(null);
 
-const priceForm = ref({
+// One-time codes/commands must not sit in the DOM for their whole 15-minute lifetime.
+// A single timer owns both, so a new invite always cancels the previous one's timer.
+let inviteClearTimer: ReturnType<typeof setTimeout> | null = null;
+function clearOneTimeSecrets() {
+  if (inviteClearTimer !== null) {
+    clearTimeout(inviteClearTimer);
+    inviteClearTimer = null;
+  }
+  createdInvite.value = null;
+  selfInvite.value = null;
+}
+function showOneTimeSecret(slot: 'created' | 'self', value: any) {
+  clearOneTimeSecrets();
+  if (slot === 'created') createdInvite.value = value;
+  else selfInvite.value = value;
+  inviteClearTimer = setTimeout(clearOneTimeSecrets, secretDisplayMs(value?.expires_in));
+}
+
+type PriceRateField =
+  | 'input_per_m_usd'
+  | 'cache_write_per_m_usd'
+  | 'cache_read_per_m_usd'
+  | 'output_per_m_usd'
+  | 'input_gt200k_per_m_usd'
+  | 'cache_write_gt200k_per_m_usd'
+  | 'cache_read_gt200k_per_m_usd'
+  | 'output_gt200k_per_m_usd';
+
+type PriceForm = {
+  model_id: string;
+  effective_from: number | undefined;
+  pool_id: 'gemini' | 'claude';
+  pool_weight_multiplier: number;
+} & Record<PriceRateField, number | undefined>;
+
+const PRICE_RATE_FIELDS: PriceRateField[] = [
+  'input_per_m_usd',
+  'cache_write_per_m_usd',
+  'cache_read_per_m_usd',
+  'output_per_m_usd',
+  'input_gt200k_per_m_usd',
+  'cache_write_gt200k_per_m_usd',
+  'cache_read_gt200k_per_m_usd',
+  'output_gt200k_per_m_usd',
+];
+
+const GT200K_RATE_FIELDS: Array<{ key: PriceRateField; micro: string; label: string; title: string }> = [
+  { key: 'input_gt200k_per_m_usd', micro: 'input_gt200k_per_m_micro_usd', label: 'In >200k $/1M', title: 'Input >=200k $/1M' },
+  { key: 'cache_write_gt200k_per_m_usd', micro: 'cache_write_gt200k_per_m_micro_usd', label: 'CacheW >200k $/1M', title: 'Cache Write >=200k $/1M' },
+  { key: 'cache_read_gt200k_per_m_usd', micro: 'cache_read_gt200k_per_m_micro_usd', label: 'CacheR >200k $/1M', title: 'Cache Read >=200k $/1M' },
+  { key: 'output_gt200k_per_m_usd', micro: 'output_gt200k_per_m_micro_usd', label: 'Out >200k $/1M', title: 'Output >=200k $/1M' },
+];
+
+const priceForm = ref<PriceForm>({
   model_id: '',
-  pool_id: 'gemini' as 'gemini' | 'claude',
+  effective_from: undefined,
+  pool_id: 'gemini',
   input_per_m_usd: 2.0,
   cache_write_per_m_usd: 2.5,
   cache_read_per_m_usd: 0.2,
   output_per_m_usd: 12.0,
+  input_gt200k_per_m_usd: undefined,
+  cache_write_gt200k_per_m_usd: undefined,
+  cache_read_gt200k_per_m_usd: undefined,
+  output_gt200k_per_m_usd: undefined,
   pool_weight_multiplier: 1.0,
 });
+
+// Whether the form is editing an existing (model_id, effective_from) rule, to avoid
+// silently creating/overwriting the (model_id, 0) baseline when saving an edit.
+const editingRule = ref<{ model_id: string; effective_from: number } | null>(null);
 
 const alertForm = ref({
   provider: 'feishu' as 'feishu' | 'wecom' | 'dingtalk' | 'telegram' | 'discord',
   name: '',
   webhook_url: '',
   secret: '',
+  low_quota_threshold_pct: 20,
+});
+
+// Inline PATCH editor: `provider`/`id`/`created_at` are immutable server-side, so the form
+// never sends them. A blank webhook_url means "keep the stored URL" (revalidated by the API).
+const editingAlertId = ref<string | null>(null);
+const alertEdit = ref({
+  name: '',
+  webhook_url: '',
+  secret: '',
+  enabled: true,
+  notify_low_quota: true,
+  notify_ghost_drop: true,
+  notify_daily_report: true,
   low_quota_threshold_pct: 20,
 });
 
@@ -83,6 +187,22 @@ const T = computed(() =>
         memberCount: '成员人数',
         memberShareTitle: '成员校准后占池比例（含公平份额虚线）',
         calibratedHint: '已按模型扣池倍率校准',
+        langLabel: '切换语言（部分英文）/ Partial English',
+        themeLabel: '切换明暗主题',
+        switchToLight: '切换到亮色主题',
+        switchToDark: '切换到暗色主题',
+        sessionExpired: '会话已过期或被撤销，请重新登录',
+        loadFailed: '加载失败',
+        saveAndRecompute: '保存并重算历史',
+        edit: '编辑',
+        exportSnapshot: '导出诊断快照 (partial)',
+        exportSnapshotFailed: '导出诊断快照失败',
+        snapshotTruncated: '该快照已截断（仅部分表/记录），不支持恢复',
+        saveConfig: '保存配置',
+        minClientVersion: '最低客户端版本 (HTTP 426):',
+        guardrailMode: '预算护栏模式:',
+        unknownAccountPolicy: '未知账号策略:',
+        toastRegion: '状态提示',
       }
     : {
         overview: 'Overview',
@@ -106,16 +226,44 @@ const T = computed(() =>
         memberCount: 'Members',
         memberShareTitle: 'Calibrated Member Pool Share (with Fair-Share Marker)',
         calibratedHint: 'Weighted by model pool multipliers',
+        langLabel: 'Switch language (partial English) / 中文',
+        themeLabel: 'Toggle color theme',
+        switchToLight: 'Switch to light theme',
+        switchToDark: 'Switch to dark theme',
+        sessionExpired: 'Session expired or revoked, please sign in again',
+        loadFailed: 'Load failed',
+        saveAndRecompute: 'Save & recompute history',
+        edit: 'Edit',
+        exportSnapshot: 'Export diagnostic snapshot (partial)',
+        exportSnapshotFailed: 'Diagnostic snapshot export failed',
+        snapshotTruncated: 'Snapshot truncated (partial tables/records); restore is not supported',
+        saveConfig: 'Save settings',
+        minClientVersion: 'Min client version (HTTP 426):',
+        guardrailMode: 'Budget guardrail mode:',
+        unknownAccountPolicy: 'Unknown account policy:',
+        toastRegion: 'Status messages',
       },
 );
 
 watch(
-  theme,
-  (val) => {
-    document.documentElement.setAttribute('data-theme', val);
+  [theme, lang],
+  ([nextTheme, nextLang]) => {
+    document.documentElement.setAttribute('data-theme', nextTheme);
+    document.documentElement.lang = nextLang === 'en' ? 'en' : 'zh-CN';
+    persistPreference(THEME_KEY, nextTheme);
+    persistPreference(LANG_KEY, nextLang);
   },
   { immediate: true },
 );
+
+// Follow the OS color scheme only while the user has not made an explicit choice.
+if (!hasStoredTheme) {
+  const colorScheme = window.matchMedia('(prefers-color-scheme: dark)');
+  const onSchemeChange = (e: MediaQueryListEvent) => {
+    theme.value = e.matches ? 'dark' : 'light';
+  };
+  colorScheme.addEventListener?.('change', onSchemeChange);
+}
 
 async function checkAuthAndLoad() {
   authError.value = '';
@@ -128,10 +276,28 @@ async function checkAuthAndLoad() {
     if (me.authenticated) {
       showPublicGuide.value = false;
       await loadCurrentTab();
+    } else {
+      clearData();
     }
   } catch (e: any) {
     authError.value = e.message;
+    handleApiFailure(e);
   }
+}
+
+/** One place for 401/403: revoke the local view of the session and drop stale dashboard data. */
+function handleApiFailure(e: unknown): boolean {
+  if (!(e instanceof ApiError) || (e.status !== 401 && e.status !== 403)) return false;
+  authenticated.value = false;
+  viewerRole.value = null;
+  authError.value = T.value.sessionExpired;
+  clearData();
+  notify(T.value.sessionExpired);
+  return true;
+}
+
+function failureMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 async function loginAdmin() {
@@ -158,8 +324,7 @@ function clearData() {
   auditData.value = null;
   pricingData.value = null;
   settingsData.value = null;
-  createdInvite.value = null;
-  selfInvite.value = null;
+  clearOneTimeSecrets();
 }
 
 async function logout() {
@@ -168,7 +333,6 @@ async function logout() {
   } catch {
     // ignore
   }
-  localStorage.removeItem('agyfd_admin_key');
   authenticated.value = false;
   viewerRole.value = null;
   clearData();
@@ -179,9 +343,9 @@ async function loadCurrentTab() {
   if (activeTab.value === 'guide') return;
   // Ignore out-of-order responses when tabs/windows change rapidly.
   const generation = ++loadGeneration;
+  const tab = activeTab.value;
   const isCurrent = () => generation === loadGeneration;
   try {
-    const tab = activeTab.value;
     let data: any;
     if (tab === 'overview') {
       data = await apiFetch(`/api/v1/dashboard/overview?window=${overviewWindow.value}`);
@@ -204,11 +368,21 @@ async function loadCurrentTab() {
     else if (tab === 'pricing') pricingData.value = data;
     else settingsData.value = data;
   } catch (e: any) {
-    if (isCurrent()) notify(`加载失败: ${e.message}`);
+    if (!isCurrent()) return;
+    // Never leave previously fetched numbers on screen after a failed refresh.
+    if (tab === 'overview') overview.value = null;
+    else if (tab === 'members') membersData.value = null;
+    else if (tab === 'analytics') analyticsData.value = null;
+    else if (tab === 'audit') auditData.value = null;
+    else if (tab === 'pricing') pricingData.value = null;
+    else settingsData.value = null;
+    if (!handleApiFailure(e)) notify(`${T.value.loadFailed}: ${failureMessage(e)}`);
   }
 }
 
-watch([activeTab, overviewWindow, analyticsDays], () => {
+watch([activeTab, overviewWindow, analyticsDays], ([nextTab], [prevTab]) => {
+  // Leaving the members tab must drop the one-time invite codes/commands from the DOM.
+  if (nextTab !== prevTab) clearOneTimeSecrets();
   if (authenticated.value) loadCurrentTab();
 });
 
@@ -224,20 +398,23 @@ async function createInvite() {
         fair_share_pct: Number(inviteShare.value),
       }),
     });
-    createdInvite.value = res;
+    showOneTimeSecret('created', res);
     notify('已生成 15 分钟一次性入组命令');
     await loadCurrentTab();
   } catch (e: any) {
-    notify(`生成邀请失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`生成邀请失败: ${failureMessage(e)}`);
   }
 }
 
 async function createSelfInvite() {
   try {
-    selfInvite.value = await apiFetch('/api/v1/member/device-invite', { method: 'POST', body: '{}' });
+    showOneTimeSecret(
+      'self',
+      await apiFetch('/api/v1/member/device-invite', { method: 'POST', body: '{}' }),
+    );
     notify('已生成本人 15 分钟一次性设备/SSH Host 绑定链接');
   } catch (e: any) {
-    notify(`生成设备绑定链接失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`生成设备绑定链接失败: ${failureMessage(e)}`);
   }
 }
 
@@ -247,7 +424,7 @@ async function revokeDevice(deviceId: string, deviceName: string) {
     notify(`已吊销设备 ${deviceName}`);
     await loadCurrentTab();
   } catch (e: any) {
-    notify(`吊销失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`吊销失败: ${failureMessage(e)}`);
   }
 }
 
@@ -259,33 +436,69 @@ async function waiveMember(memberId: string, name: string) {
     });
     notify(`已为 ${name} 豁免 6 小时红线保护锁`);
   } catch (e: any) {
-    notify(`豁免失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`豁免失败: ${failureMessage(e)}`);
   }
 }
 
 function selectRuleForEdit(r: any) {
+  const effectiveFrom = num(r.effective_from, 0);
+  // The table stores micro-USD; the form works in $/1M tokens.
   priceForm.value = {
     model_id: r.model_id,
+    effective_from: effectiveFrom,
     pool_id: r.pool_id === 'claude' ? 'claude' : 'gemini',
-    input_per_m_usd: Number((r.input_per_m_micro_usd / 1e6).toFixed(4)),
-    cache_write_per_m_usd: Number((r.cache_write_per_m_micro_usd / 1e6).toFixed(4)),
-    cache_read_per_m_usd: Number((r.cache_read_per_m_micro_usd / 1e6).toFixed(4)),
-    output_per_m_usd: Number((r.output_per_m_micro_usd / 1e6).toFixed(4)),
-    pool_weight_multiplier: r.pool_weight_multiplier,
+    input_per_m_usd: num(r.input_per_m_micro_usd) / 1e6,
+    cache_write_per_m_usd: num(r.cache_write_per_m_micro_usd) / 1e6,
+    cache_read_per_m_usd: num(r.cache_read_per_m_micro_usd) / 1e6,
+    output_per_m_usd: num(r.output_per_m_micro_usd) / 1e6,
+    input_gt200k_per_m_usd: num(r.input_gt200k_per_m_micro_usd) / 1e6,
+    cache_write_gt200k_per_m_usd: num(r.cache_write_gt200k_per_m_micro_usd) / 1e6,
+    cache_read_gt200k_per_m_usd: num(r.cache_read_gt200k_per_m_micro_usd) / 1e6,
+    output_gt200k_per_m_usd: num(r.output_gt200k_per_m_micro_usd) / 1e6,
+    pool_weight_multiplier: num(r.pool_weight_multiplier, 1),
   };
+  editingRule.value = { model_id: r.model_id, effective_from: effectiveFrom };
 }
 
 async function submitPricing() {
-  if (!priceForm.value.model_id) return;
+  const form = priceForm.value;
+  if (!form.model_id) return;
+  // Editing a versioned rule must not insert/overwrite the (model_id, 0) baseline.
+  if (editingRule.value && (editingRule.value.model_id !== form.model_id
+    || editingRule.value.effective_from !== form.effective_from)) {
+    notify(lang.value === 'zh'
+      ? '编辑已有版本时不能修改 model_id / effective_from，请先取消编辑再新建'
+      : 'Cannot change model_id/effective_from while editing an existing version');
+    return;
+  }
+  const payload: Record<string, unknown> = {
+    model_id: form.model_id,
+    pool_id: form.pool_id,
+    pool_weight_multiplier: form.pool_weight_multiplier,
+  };
+  if (form.effective_from !== undefined) payload.effective_from = form.effective_from;
+  for (const key of PRICE_RATE_FIELDS) {
+    const v = form[key];
+    // New rules may leave optional rates undefined to use server defaults.
+    if (v === undefined) continue;
+    // v-model.number yields '' for a cleared number input; never send NaN or a string.
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < 0) {
+      notify(lang.value === 'zh' ? '价格必须是非负有限数字' : 'Rates must be non-negative finite numbers');
+      return;
+    }
+    payload[key] = n;
+  }
   try {
     const res = await apiFetch<{ recomputed_buckets: number }>('/api/v1/admin/pricing', {
       method: 'POST',
-      body: JSON.stringify(priceForm.value),
+      body: JSON.stringify(payload),
     });
-    notify(`已更新定价并重算 ${res.recomputed_buckets} 个历史 15m 桶`);
+    notify(`已更新定价并重算 ${num(res?.recomputed_buckets)} 个历史 15m 桶`);
+    editingRule.value = null;
     await loadCurrentTab();
   } catch (e: any) {
-    notify(`更新定价失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`更新定价失败: ${failureMessage(e)}`);
   }
 }
 
@@ -302,7 +515,7 @@ async function triggerCalibrate() {
       auditData.value.recommendations = res.recommendations;
     }
   } catch (e: any) {
-    notify(`校准失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`校准失败: ${failureMessage(e)}`);
   }
 }
 
@@ -315,7 +528,7 @@ async function saveSettings() {
     });
     notify('系统规则已保存');
   } catch (e: any) {
-    notify(`保存配置失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`保存配置失败: ${failureMessage(e)}`);
   }
 }
 
@@ -329,7 +542,47 @@ async function addAlertChannel() {
     notify('通知通道已添加');
     await loadCurrentTab();
   } catch (e: any) {
-    notify(`添加通道失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`添加通道失败: ${failureMessage(e)}`);
+  }
+}
+
+function startAlertEdit(a: any) {
+  editingAlertId.value = a.id;
+  alertEdit.value = {
+    name: a.name ?? '',
+    webhook_url: '',
+    secret: '',
+    enabled: !!a.enabled,
+    notify_low_quota: !!a.notify_low_quota,
+    notify_ghost_drop: !!a.notify_ghost_drop,
+    notify_daily_report: !!a.notify_daily_report,
+    low_quota_threshold_pct: Number(a.low_quota_threshold_pct) || 20,
+  };
+}
+
+async function saveAlertEdit() {
+  const id = editingAlertId.value;
+  if (!id || !alertEdit.value.name.trim()) return;
+  const body: Record<string, unknown> = {
+    name: alertEdit.value.name.trim(),
+    enabled: alertEdit.value.enabled,
+    notify_low_quota: alertEdit.value.notify_low_quota,
+    notify_ghost_drop: alertEdit.value.notify_ghost_drop,
+    notify_daily_report: alertEdit.value.notify_daily_report,
+    low_quota_threshold_pct: Math.max(1, Math.min(99, Math.round(Number(alertEdit.value.low_quota_threshold_pct) || 20))),
+  };
+  if (alertEdit.value.webhook_url.trim()) body.webhook_url = alertEdit.value.webhook_url.trim();
+  if (alertEdit.value.secret.trim()) body.secret = alertEdit.value.secret.trim();
+  try {
+    await apiFetch(`/api/v1/admin/alerts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    editingAlertId.value = null;
+    notify('通知通道已更新');
+    await loadCurrentTab();
+  } catch (e: any) {
+    if (!handleApiFailure(e)) notify(`更新通道失败: ${failureMessage(e)}`);
   }
 }
 
@@ -341,7 +594,7 @@ async function testAlertChannel(id: string) {
     );
     notify(res.sent ? '测试通知发送成功' : `发送失败: ${res.reason ?? 'unknown'}`);
   } catch (e: any) {
-    notify(`测试通知失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`测试通知失败: ${failureMessage(e)}`);
   }
 }
 
@@ -351,26 +604,38 @@ async function deleteAlertChannel(id: string) {
     notify('通知通道已删除');
     await loadCurrentTab();
   } catch (e: any) {
-    notify(`删除通道失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`删除通道失败: ${failureMessage(e)}`);
   }
 }
 
 async function downloadBackup() {
   try {
-    const data = await apiFetch('/api/v1/admin/backup');
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const data = await apiFetch<any>('/api/v1/admin/backup');
+    // The route exports a bounded diagnostic snapshot, not a restorable backup.
+    const doc: Record<string, unknown> =
+      data && typeof data === 'object' ? { ...(data as Record<string, unknown>) } : {};
+    if (doc.truncated === undefined) {
+      doc.truncated = Array.isArray(doc.buckets) && doc.buckets.length >= 5000;
+    }
+    doc.partial = true;
+    doc.restore_supported = false;
+    doc.note = doc.note ?? T.value.snapshotTruncated;
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `agyfd-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `agyfd-diagnostic-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    // Revoking in the same task can cancel the download in Chrome/Safari.
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   } catch (e: any) {
-    notify(`导出备份失败: ${e.message}`);
+    if (!handleApiFailure(e)) notify(`${T.value.exportSnapshotFailed}: ${failureMessage(e)}`);
   }
 }
 
-const tokenStackOption = computed<echarts.EChartsOption>(() => {
+const tokenStackOption = computed<EChartsCoreOption>(() => {
   const daily = analyticsData.value?.daily ?? [];
   return {
     tooltip: { trigger: 'axis' },
@@ -387,7 +652,7 @@ const tokenStackOption = computed<echarts.EChartsOption>(() => {
   };
 });
 
-const heatmapOption = computed<echarts.EChartsOption>(() => {
+const heatmapOption = computed<EChartsCoreOption>(() => {
   const hm = analyticsData.value?.heatmap ?? [];
   return {
     tooltip: { trigger: 'axis' },
@@ -424,22 +689,27 @@ onMounted(checkAuthAndLoad);
         <span>agy-family-dashboard</span>
       </div>
 
-      <nav class="nav" v-if="authenticated">
-        <button :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">{{ T.overview }}</button>
-        <button :class="{ active: activeTab === 'members' }" @click="activeTab = 'members'">{{ T.members }}</button>
-        <button :class="{ active: activeTab === 'analytics' }" @click="activeTab = 'analytics'">{{ T.analytics }}</button>
-        <button :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">{{ T.audit }}</button>
-        <button :class="{ active: activeTab === 'pricing' }" @click="activeTab = 'pricing'">{{ T.pricing }}</button>
-        <button :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">{{ T.settings }}</button>
-        <button :class="{ active: activeTab === 'guide' }" @click="activeTab = 'guide'">{{ T.guide }}</button>
+      <nav class="nav" v-if="authenticated" :aria-label="T.overview">
+        <button :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'" :aria-current="activeTab === 'overview' ? 'page' : undefined">{{ T.overview }}</button>
+        <button :class="{ active: activeTab === 'members' }" @click="activeTab = 'members'" :aria-current="activeTab === 'members' ? 'page' : undefined">{{ T.members }}</button>
+        <button :class="{ active: activeTab === 'analytics' }" @click="activeTab = 'analytics'" :aria-current="activeTab === 'analytics' ? 'page' : undefined">{{ T.analytics }}</button>
+        <button :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'" :aria-current="activeTab === 'audit' ? 'page' : undefined">{{ T.audit }}</button>
+        <button :class="{ active: activeTab === 'pricing' }" @click="activeTab = 'pricing'" :aria-current="activeTab === 'pricing' ? 'page' : undefined">{{ T.pricing }}</button>
+        <button :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'" :aria-current="activeTab === 'settings' ? 'page' : undefined">{{ T.settings }}</button>
+        <button :class="{ active: activeTab === 'guide' }" @click="activeTab = 'guide'" :aria-current="activeTab === 'guide' ? 'page' : undefined">{{ T.guide }}</button>
       </nav>
 
       <div class="actions">
         <button v-if="!authenticated" class="btn" @click="showPublicGuide = !showPublicGuide">
           {{ showPublicGuide ? T.backToLogin : T.guide }}
         </button>
-        <button class="btn" @click="lang = lang === 'zh' ? 'en' : 'zh'">{{ lang === 'zh' ? 'EN' : '中' }}</button>
-        <button class="btn" @click="theme = theme === 'dark' ? 'light' : 'dark'">
+        <button class="btn" :aria-label="T.langLabel" :title="T.langLabel" @click="lang = lang === 'zh' ? 'en' : 'zh'">{{ lang === 'zh' ? 'EN (partial)' : '中 (partial)' }}</button>
+        <button
+          class="btn"
+          :aria-label="theme === 'dark' ? T.switchToLight : T.switchToDark"
+          :title="T.themeLabel"
+          @click="theme = theme === 'dark' ? 'light' : 'dark'"
+        >
           {{ theme === 'dark' ? '☀' : '☾' }}
         </button>
         <button v-if="authenticated" class="btn" @click="logout">{{ T.logout }}</button>
@@ -447,7 +717,7 @@ onMounted(checkAuthAndLoad);
     </header>
 
     <main class="container">
-      <div v-if="toast" class="card" style="border-color: var(--accent); padding: 10px 16px;">
+      <div v-if="toast" class="card" role="status" aria-live="polite" :aria-label="T.toastRegion" style="border-color: var(--accent); padding: 10px 16px;">
         {{ toast }}
       </div>
 
@@ -570,7 +840,10 @@ onMounted(checkAuthAndLoad);
             <button class="btn btn-primary" @click="createInvite">生成 15 分钟一次性邀请</button>
           </div>
           <div v-if="createdInvite" style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px;">
-            <div class="muted">macOS / Linux / App SSH Host 一行入组：</div>
+            <div class="muted">
+              macOS / Linux / App SSH Host 一行入组：
+              <button class="btn" @click="clearOneTimeSecrets()">隐藏一次性命令</button>
+            </div>
             <div class="code-block mono">{{ createdInvite.unix_install_cmd }}</div>
             <div class="muted">Windows PowerShell：</div>
             <div class="code-block mono">{{ createdInvite.windows_install_cmd }}</div>
@@ -583,7 +856,8 @@ onMounted(checkAuthAndLoad);
             <button class="btn btn-primary" @click="createSelfInvite">生成 15 分钟一次性绑定 URI</button>
           </h3>
           <div v-if="selfInvite" class="code-block mono" style="margin-top: 8px;">
-            agyfd join "{{ selfInvite.join_uri }}"
+            <div>agyfd join "{{ selfInvite.join_uri }}"</div>
+            <button class="btn" @click="clearOneTimeSecrets()">隐藏一次性绑定 URI</button>
           </div>
         </section>
 
@@ -791,18 +1065,43 @@ onMounted(checkAuthAndLoad);
         <section v-if="viewerRole === 'admin'" class="card">
           <h3 class="card-title">新增 / 更新模型价格与扣池倍率（自动重算历史账本）</h3>
           <div class="form-row">
-            <input v-model="priceForm.model_id" placeholder="model_id (如 gemini-4-argon)" />
-            <select v-model="priceForm.pool_id">
+            <input id="price-model-id" v-model="priceForm.model_id" placeholder="model_id (如 gemini-4-argon)" :disabled="!!editingRule" :aria-label="'model_id'" />
+            <select id="price-pool-id" v-model="priceForm.pool_id" aria-label="Pool">
               <option value="gemini">gemini</option>
               <option value="claude">claude</option>
             </select>
-            <input v-model.number="priceForm.input_per_m_usd" type="number" step="0.1" placeholder="In $/1M" title="Input $/1M" style="width: 90px;" />
-            <input v-model.number="priceForm.cache_write_per_m_usd" type="number" step="0.1" placeholder="CacheW $/1M" title="Cache Write $/1M" style="width: 105px;" />
-            <input v-model.number="priceForm.cache_read_per_m_usd" type="number" step="0.05" placeholder="CacheR $/1M" title="Cache Read $/1M" style="width: 105px;" />
-            <input v-model.number="priceForm.output_per_m_usd" type="number" step="0.5" placeholder="Out $/1M" title="Output $/1M" style="width: 90px;" />
-            <input v-model.number="priceForm.pool_weight_multiplier" type="number" step="0.1" placeholder="倍率" title="Pool Multiplier" style="width: 80px;" />
-            <button class="btn btn-primary" @click="submitPricing">保存并重算历史</button>
+            <label class="muted" for="price-effective-from">effective_from</label>
+            <input
+              id="price-effective-from"
+              v-model.number="priceForm.effective_from"
+              type="number"
+              step="1"
+              min="0"
+              title="effective_from (unix seconds); editing keeps the existing version"
+              :disabled="!!editingRule"
+              style="width: 130px;"
+            />
+            <input v-model.number="priceForm.input_per_m_usd" type="number" step="0.1" placeholder="In $/1M" title="Input $/1M" :aria-label="'Input $/1M'" style="width: 90px;" />
+            <input v-model.number="priceForm.cache_write_per_m_usd" type="number" step="0.1" placeholder="CacheW $/1M" title="Cache Write $/1M" :aria-label="'Cache Write $/1M'" style="width: 105px;" />
+            <input v-model.number="priceForm.cache_read_per_m_usd" type="number" step="0.05" placeholder="CacheR $/1M" title="Cache Read $/1M" :aria-label="'Cache Read $/1M'" style="width: 105px;" />
+            <input v-model.number="priceForm.output_per_m_usd" type="number" step="0.5" placeholder="Out $/1M" title="Output $/1M" :aria-label="'Output $/1M'" style="width: 90px;" />
+            <input
+              v-for="f in GT200K_RATE_FIELDS"
+              :key="f.key"
+              v-model.number="priceForm[f.key]"
+              type="number"
+              step="0.1"
+              min="0"
+              :placeholder="f.label"
+              :title="f.title"
+              :aria-label="f.title"
+              style="width: 130px;"
+            />
+            <input v-model.number="priceForm.pool_weight_multiplier" type="number" step="0.1" placeholder="倍率" title="Pool Multiplier" aria-label="Pool Multiplier" style="width: 80px;" />
+            <button class="btn btn-primary" @click="submitPricing">{{ T.saveAndRecompute }}</button>
+            <button v-if="editingRule" class="btn" @click="editingRule = null; priceForm.effective_from = undefined">新建版本</button>
           </div>
+          <p v-if="editingRule" class="muted">正在编辑 {{ editingRule.model_id }} @ {{ editingRule.effective_from }}；保存只会更新该版本。</p>
         </section>
 
         <section class="card">
@@ -826,7 +1125,7 @@ onMounted(checkAuthAndLoad);
                 <td class="mono">${{ (r.input_gt200k_per_m_micro_usd / 1e6).toFixed(2) }} / ${{ (r.output_gt200k_per_m_micro_usd / 1e6).toFixed(2) }}</td>
                 <td class="mono"><strong>{{ r.pool_weight_multiplier }}x</strong></td>
                 <td v-if="viewerRole === 'admin'">
-                  <button class="btn" @click="selectRuleForEdit(r)">编辑</button>
+                  <button class="btn" @click="selectRuleForEdit(r)">{{ T.edit }}</button>
                 </td>
               </tr>
             </tbody>
@@ -839,22 +1138,23 @@ onMounted(checkAuthAndLoad);
         <section class="card">
           <h3 class="card-title">
             <span>系统规则与客户端门禁</span>
-            <button v-if="viewerRole === 'admin'" class="btn" @click="downloadBackup">导出 JSON 备份</button>
+            <button v-if="viewerRole === 'admin'" class="btn" @click="downloadBackup">{{ T.exportSnapshot }}</button>
           </h3>
+          <p v-if="viewerRole === 'admin'" class="muted" style="font-size: 12px;">{{ T.snapshotTruncated }}</p>
           <div class="form-row">
-            <label class="muted">最低客户端版本 (HTTP 426):</label>
-            <input v-model="settingsData.settings.min_client_version" style="width: 110px;" />
-            <label class="muted">预算护栏模式:</label>
-            <select v-model="settingsData.settings.guardrail_mode">
+            <label class="muted" for="setting-min-client-version">{{ T.minClientVersion }}</label>
+            <input id="setting-min-client-version" v-model="settingsData.settings.min_client_version" style="width: 110px;" />
+            <label class="muted" for="setting-guardrail-mode">{{ T.guardrailMode }}</label>
+            <select id="setting-guardrail-mode" v-model="settingsData.settings.guardrail_mode">
               <option value="enforce">三级软锁生效 (enforce)</option>
               <option value="observe_only">仅观测提醒 (observe_only)</option>
             </select>
-            <label class="muted">未知账号策略:</label>
-            <select v-model="settingsData.settings.unknown_account_policy">
+            <label class="muted" for="setting-unknown-account-policy">{{ T.unknownAccountPolicy }}</label>
+            <select id="setting-unknown-account-policy" v-model="settingsData.settings.unknown_account_policy">
               <option value="family">默认记入家庭组 (family)</option>
               <option value="exempt">默认免计 (exempt)</option>
             </select>
-            <button v-if="viewerRole === 'admin'" class="btn btn-primary" @click="saveSettings">保存配置</button>
+            <button v-if="viewerRole === 'admin'" class="btn btn-primary" @click="saveSettings">{{ T.saveConfig }}</button>
           </div>
         </section>
 
@@ -883,9 +1183,28 @@ onMounted(checkAuthAndLoad);
                 <td><span class="pill">{{ a.provider }}</span></td>
                 <td class="mono">{{ a.low_quota_threshold_pct }}%</td>
                 <td><span class="pill ok">{{ a.enabled ? 'enabled' : 'disabled' }}</span></td>
-                <td style="display: flex; gap: 6px;">
+                <td style="display: flex; gap: 6px; flex-wrap: wrap;">
+                  <button class="btn" @click="startAlertEdit(a)">编辑</button>
                   <button class="btn" @click="testAlertChannel(a.id)">测试</button>
                   <button class="btn" @click="deleteAlertChannel(a.id)">删除</button>
+                </td>
+              </tr>
+              <tr v-if="editingAlertId">
+                <td colspan="5">
+                  <div class="form-row" style="margin-bottom: 8px;">
+                    <input v-model="alertEdit.name" placeholder="通道名称" aria-label="通道名称" />
+                    <input v-model="alertEdit.webhook_url" placeholder="新 Webhook URL (留空保持原值)" aria-label="新 Webhook URL" style="min-width: 280px;" />
+                    <input v-model="alertEdit.secret" placeholder="新 Secret (留空保持原值)" aria-label="新 Secret" />
+                    <label>阈值 %<input v-model.number="alertEdit.low_quota_threshold_pct" type="number" min="1" max="99" style="width: 80px;" aria-label="低余量阈值" /></label>
+                  </div>
+                  <div class="form-row">
+                    <label><input type="checkbox" v-model="alertEdit.enabled" /> 启用</label>
+                    <label><input type="checkbox" v-model="alertEdit.notify_low_quota" /> 低余量</label>
+                    <label><input type="checkbox" v-model="alertEdit.notify_ghost_drop" /> 幽灵掉额</label>
+                    <label><input type="checkbox" v-model="alertEdit.notify_daily_report" /> 每日战报</label>
+                    <button class="btn btn-primary" @click="saveAlertEdit">保存修改</button>
+                    <button class="btn" @click="editingAlertId = null">取消</button>
+                  </div>
                 </td>
               </tr>
               <tr v-if="!settingsData.alerts?.length">

@@ -22,6 +22,28 @@ export interface PricingRule {
  * same version rather than MAX(effective_from), which retroactively re-attributes all history
  * (and can pick a future-dated rule).
  */
+/**
+ * SQL expression for the pool-weighted cost of a usage row. Kept in one place so overview,
+ * calibration, daily reports and analytics cannot diverge on the multiplier/tie-break.
+ * Only rows with a pricing rule (and therefore a known pool) are attributed to a family.
+ */
+export const WEIGHTED_USAGE_AGGREGATE_SQL =
+  'SUM(CAST(u.computed_cost_micro_usd AS REAL) * COALESCE(p.pool_weight_multiplier, 1.0))';
+
+/** The four quota pools the collector can report. */
+export const OFFICIAL_QUOTA_POOLS = [
+  'gemini_weekly', 'gemini_5h', 'claude_weekly', 'claude_5h',
+] as const;
+
+/** Heavy models shown in the soft guardrail (mirrored by crates/agyfd-core/src/types.rs). */
+export const HEAVY_MODELS = [
+  'claude-opus-4-6-thinking',
+  'claude-opus-5-5',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-3-1-pro-high',
+] as const;
+
 export const LATEST_PRICING_JOIN_SQL = `LEFT JOIN pricing_rules p
   ON p.model_id = u.model_id
  AND p.effective_from = (
@@ -39,9 +61,34 @@ export interface TokenCounts {
 }
 
 /**
+ * Hard ceiling for a single bucket's cost (micro-USD). Keeps SUM(INTEGER) aggregates
+ * far away from SQLite's 9.22e18 integer overflow even across thousands of buckets.
+ */
+export const MAX_COST_MICRO_USD = 1_000_000_000_000;
+
+/**
  * Computes integer micro-USD cost on the server using the model's standard or >=200k tier rates.
  * Thinking tokens are billed at the output token rate without double-counting response output tokens.
  */
+/**
+ * Derives the >=200k-tier rates from the four standard per-million rates. The baseline is the
+ * documented 2x/2x/2x/1.5x uplift; used by both the seed derivation and the admin API fallback
+ * so a new pricing rule can never silently lose its long-context rates.
+ */
+export function deriveGt200kRates(input: number, cacheWrite: number, cacheRead: number, output: number) {
+  return {
+    input_gt200k: input * 2,
+    cache_write_gt200k: cacheWrite * 2,
+    cache_read_gt200k: cacheRead * 2,
+    output_gt200k: output * 1.5,
+  };
+}
+
+/** USD per million tokens -> integer micro-USD (the unit stored in pricing_rules). */
+export function usdPerMillionToMicro(usd: number): number {
+  return Math.round(usd * 1_000_000);
+}
+
 export function computeCostMicroUsd(tokens: TokenCounts, rule: PricingRule): number {
   const isLong = tokens.context_tier === 'gt200k';
   const inputRate = isLong ? rule.input_gt200k_per_m_micro_usd : rule.input_per_m_micro_usd;
@@ -62,8 +109,9 @@ export function computeCostMicroUsd(tokens: TokenCounts, rule: PricingRule): num
     1_000_000;
 
   // Clamp to SQLite INTEGER range: even a validated huge token count multiplied by the maximum
-  // admin-configurable rate must never produce a REAL/Infinity in an INTEGER column.
-  return Math.min(9_000_000_000_000_000, Math.max(0, Math.round(cost) || 0));
+  // admin-configurable rate must never produce a REAL/Infinity in an INTEGER column, and repeated
+  // rows must not let an aggregate SUM overflow.
+  return Math.min(MAX_COST_MICRO_USD, Math.max(0, Math.round(cost) || 0));
 }
 
 export async function findPricingRule(
@@ -103,13 +151,35 @@ export async function recomputeModelBuckets(db: SqlDriver, modelId: string): Pro
     [modelId],
   );
 
+  // Load the model's rule versions once instead of one query per bucket (the old N+1), then
+  // binary-search the last version effective at each bucket. This must match findPricingRule's
+  // semantics: newest rule with effective_from <= bucket_15m, never a future-dated rule.
+  const rules = await db.query<PricingRule>(
+    `SELECT * FROM pricing_rules WHERE model_id = ? ORDER BY effective_from ASC`,
+    [modelId],
+  );
+  if (rules.length === 0) return 0;
+  const effectiveFrom = rules.map((r) => r.effective_from);
+
   let updated = 0;
   const now = Math.floor(Date.now() / 1000);
   const statements = [];
 
   for (const r of rows) {
-    const rule = await findPricingRule(db, modelId, r.bucket_15m);
-    if (!rule) continue;
+    let lo = 0;
+    let hi = effectiveFrom.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (effectiveFrom[mid] <= r.bucket_15m) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx < 0) continue;
+    const rule = rules[idx];
     const cost = computeCostMicroUsd(r, rule);
     statements.push({
       sql: `UPDATE usage_buckets_15m

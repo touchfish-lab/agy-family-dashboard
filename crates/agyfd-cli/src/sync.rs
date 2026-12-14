@@ -2,23 +2,27 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::time::Duration;
 
-use agyfd_core::ledger::LocalLedger;
-use agyfd_core::scanner::{compute_fingerprint, discover_conversation_dbs, scan_single_db};
-use agyfd_core::types::{CachedGuardrail, ParserHealth, SyncPayload};
-use anyhow::{bail, Context, Result};
+use agyfd_core::ledger::{LocalLedger, MAX_QUEUE_ATTEMPTS};
+use agyfd_core::scanner::{compute_fingerprint, discover_conversation_dbs_outcome, scan_single_db};
+use agyfd_core::types::{CachedGuardrail, ParserHealth, SyncPayload, UsageBucket15m};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::config::{current_platform, ClientConfig};
-use crate::hooks::are_hooks_installed;
+use crate::config::{ClientConfig, current_platform};
+use crate::hooks::{are_hooks_installed, refresh_window_summary};
 use crate::probe::{probe_quota_and_account, resolve_account_state};
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Client-side offline queue drop policy, aligned with the ledger's `MAX_QUEUE_ATTEMPTS`
+/// (48 retries) but stricter on age: quota snapshots older than 24h are stale, so retrying
+/// them is pointless even if the ledger still holds them for up to 7 days.
+const MAX_QUEUE_AGE_SECONDS: i64 = 24 * 3600;
 
 /// Device tokens and invite codes must never travel over plaintext HTTP. Local development over
-/// loopback is allowed explicitly so `?demo=1` / local self-hosting stays usable.
+/// loopback is allowed explicitly so local self-hosting stays usable.
 pub fn require_https(url: &str) -> Result<()> {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         bail!("invalid server URL");
@@ -27,20 +31,14 @@ pub fn require_https(url: &str) -> Result<()> {
         return Ok(());
     }
     if parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1"))
+        && matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
+        )
     {
         return Ok(());
     }
     bail!("refusing to send device credentials over plaintext HTTP (use https://)");
-}
-
-/// Strict outbound identifier allowlist. Mirrors the server-side `safeIdentifier` and guarantees
-/// that strings decoded from local protobuf/JSON cannot leak prompts, paths or emails in JSON.
-pub fn safe_outbound_id(v: &str, max_len: usize) -> String {
-    v.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-        .take(max_len)
-        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,12 +229,17 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
 
     // 2. Discover & incrementally scan local conversation DBs
     let root = ClientConfig::gemini_root()?;
-    let dbs = discover_conversation_dbs(&root, &cfg.extra_roots);
+    let discovery = discover_conversation_dbs_outcome(&root, &cfg.extra_roots);
+    let dbs = discovery.paths;
     let dynamic_map = ledger.get_dynamic_model_map()?;
 
     let mut active_cascades = BTreeSet::new();
     let mut skipped_busy = false;
-    let mut health = ParserHealth::default();
+    let mut health = ParserHealth {
+        // Discovery `read_dir`/entry errors are parser drift too; never discard them silently.
+        parse_error_count: discovery.errors.len() as u64,
+        ..ParserHealth::default()
+    };
     let mut unknown_models = BTreeSet::new();
 
     for db_path in &dbs {
@@ -275,6 +278,13 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         ledger.reconcile_active_sessions(&active_cascades)?;
     }
 
+    // `/afd` slash commands must render in <30ms from a single `kv_state` key. Do the one
+    // GROUP BY here (sync already holds the single-instance lock), never in PreInvocation.
+    // A cache refresh failure must not prevent a sync.
+    if let Err(e) = refresh_window_summary(&ledger, now_sec) {
+        eprintln!("Warning: could not refresh /afd window cache: {e}");
+    }
+
     let dirty_buckets = ledger.load_dirty_buckets()?;
     let odometers = ledger.load_recent_odometers(now_sec - 86_400)?;
 
@@ -297,33 +307,57 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         return Ok(payload);
     }
 
-    ledger.record_last_audit_payload(&payload)?;
-
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         // A 30x must never replay the Bearer token + whole payload to another host.
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
-    // Drain any previously queued offline transient payloads (e.g. quota snapshots) first.
-    let mut queue_blocked = false;
-    for (qid, queued_json, attempts) in ledger.due_queued_payloads(now_sec)? {
+    // `/afd confirm-burst` is local-only in PreInvocation; forward it here (best effort,
+    // 20s client timeout already applies) so the server's override row is still created.
+    if ledger
+        .get_cached_guardrail()
+        .map(|g| g.burst_confirmed_until.is_some_and(|u| u > now_sec))
+        .unwrap_or(false)
+    {
+        send_burst_confirmation(&client, &cfg);
+    }
+
+    // Drain any previously queued offline transient payloads (e.g. quota snapshots). A single
+    // failing queue entry must never stop the fresh payload from being sent (head-of-line
+    // blocking): on a transient failure we back off that entry and continue with our own request.
+    // Cap by both attempts and number of payloads so a slow/rejecting server cannot keep a
+    // huge backlog alive for unbounded time.
+    for (qid, queued_json, attempts) in ledger.due_queued_payloads(now_sec)?.into_iter().take(20) {
+        // Client-side drop policy: never retry a hopeless/stale entry. `sent_at` is the
+        // payload's own creation time (see SyncPayload), so no ledger-side change is needed.
+        let sent_at = serde_json::from_str::<serde_json::Value>(&queued_json)
+            .ok()
+            .and_then(|v| v.get("sent_at").and_then(|s| s.as_i64()))
+            .unwrap_or(0);
+        if let Some(reason) = queue_drop_reason(attempts, sent_at, now_sec) {
+            let _ = ledger.delete_queued_payload(qid);
+            eprintln!("Warning: dropped queued sync payload ({reason})");
+            continue;
+        }
         match send_raw_sync(&client, &cfg, &queued_json) {
             Ok(sr) => {
                 ledger.delete_queued_payload(qid)?;
+                // `agyfd audit` shows the exact body last put on the wire (queued path included).
+                ledger.record_last_audit_body(&queued_json)?;
                 apply_sync_response(&mut cfg, &ledger, sr)?;
             }
             Err(SyncError::UpgradeRequired(msg)) => {
                 bail!("HTTP 426 Upgrade Required: {msg}");
             }
-            Err(SyncError::Permanent(msg)) => {
-                // Drop permanently rejected queued payload (e.g. revoked token / 400) so it does not loop forever
+            Err(SyncError::Permanent(msg) | SyncError::Protocol(msg)) => {
+                // Drop permanently rejected/protocol-incompatible queued payloads so they
+                // cannot loop forever. dirty_buckets are untouched (ack semantics intact).
                 ledger.delete_queued_payload(qid)?;
-                bail!("sync permanently rejected by server: {msg}");
+                bail!("sync rejected by server: {msg}");
             }
             Err(SyncError::Transient) => {
                 ledger.mark_queued_retry(qid, attempts, now_sec)?;
-                queue_blocked = true;
                 break;
             }
         }
@@ -340,53 +374,125 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         Ok(())
     };
 
-    if queue_blocked {
-        enqueue_transient_if_needed(&ledger, &payload)?;
-        let _ = lock_file.unlock();
-        return Ok(payload);
-    }
-
     let body = serde_json::to_string(&payload)?;
     match send_raw_sync(&client, &cfg, &body) {
         Ok(sr) => {
             // Only clear buckets the server explicitly confirmed. Older servers (without
             // acknowledged_buckets) can only safely clear when the whole batch was accepted.
-            let ack = sr.acknowledged_buckets.clone();
-            if let Some(keys) = ack {
-                let acked: std::collections::BTreeSet<(i64, &str, &str)> = keys
-                    .iter()
-                    .map(|k| (k.bucket_15m, k.model_id.as_str(), k.context_tier.as_str()))
-                    .collect();
-                let confirmed: Vec<_> = dirty_buckets
-                    .iter()
-                    .filter(|b| acked.contains(&(b.bucket_15m, b.model_id.as_str(), b.context_tier.as_str())))
-                    .cloned()
-                    .collect();
-                ledger.clear_dirty_buckets(&confirmed)?;
-            } else if sr.accepted_buckets == dirty_buckets.len() {
-                ledger.clear_dirty_buckets(&dirty_buckets)?;
-            }
+            let confirmed = confirmed_buckets(&dirty_buckets, &sr);
+            ledger.clear_dirty_buckets(&confirmed)?;
+            ledger.record_last_audit_body(&body)?;
             apply_sync_response(&mut cfg, &ledger, sr)?;
         }
         Err(SyncError::UpgradeRequired(msg)) => {
             bail!("HTTP 426 Upgrade Required: {msg}");
         }
-        Err(SyncError::Permanent(msg)) => {
-            bail!("sync permanently rejected by server: {msg}");
+        Err(SyncError::Permanent(msg) | SyncError::Protocol(msg)) => {
+            bail!("sync rejected by server: {msg}");
         }
         Err(SyncError::Transient) => {
             enqueue_transient_if_needed(&ledger, &payload)?;
         }
     }
 
-    let _ = lock_file.unlock();
+    let _ = fs2::FileExt::unlock(&lock_file);
     Ok(payload)
 }
 
+/// Returns `Some(reason)` when a queued offline payload must be dropped instead of retried:
+/// exceeded retry budget (mirrors the ledger's MAX_QUEUE_ATTEMPTS) or too old for its quota
+/// snapshots to still be meaningful. Uses `sent_at` from the queued payload itself, so the
+/// policy works with the existing `due_queued_payloads` API and complements the ledger's
+/// own MAX_QUEUE_ATTEMPTS / MAX_QUEUE_AGE_SEC cleanup (no ledger change required).
+pub(crate) fn queue_drop_reason(attempts: u32, sent_at: i64, now_sec: i64) -> Option<&'static str> {
+    if i64::from(attempts) >= i64::from(MAX_QUEUE_ATTEMPTS) {
+        return Some("max attempts exceeded");
+    }
+    // Drop unknown timestamps too: an unparseable queue entry cannot be aged correctly.
+    if sent_at <= 0 || now_sec.saturating_sub(sent_at) > MAX_QUEUE_AGE_SECONDS {
+        return Some("expired");
+    }
+    None
+}
+
+/// Forwards a locally-recorded Tier 2 burst confirmation to the server outside the hook path.
+/// Called by `run_sync`; failures are non-fatal (the local 1h override already applies).
+pub(crate) fn send_burst_confirmation(client: &reqwest::blocking::Client, cfg: &ClientConfig) {
+    let url = format!("{}/api/v1/member/burst-confirm", cfg.server_url);
+    if require_https(&url).is_err() {
+        return;
+    }
+    let _ = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", cfg.device_token))
+        .json(&json!({}))
+        .send();
+}
+
+/// Pure acknowledgement decision: from the buckets we sent, return ONLY those the server
+/// confirmed. `Some(acknowledged_buckets)` is authoritative even when truncated/rejected;
+/// legacy servers without that field may only clear when the whole batch was accepted.
+fn confirmed_buckets(sent: &[UsageBucket15m], sr: &SyncResponse) -> Vec<UsageBucket15m> {
+    match sr.acknowledged_buckets.as_deref() {
+        Some(keys) => {
+            let acked: BTreeSet<(i64, &str, &str)> = keys
+                .iter()
+                .map(|k| (k.bucket_15m, k.model_id.as_str(), k.context_tier.as_str()))
+                .collect();
+            sent.iter()
+                .filter(|b| {
+                    acked.contains(&(b.bucket_15m, b.model_id.as_str(), b.context_tier.as_str()))
+                })
+                .cloned()
+                .collect()
+        }
+        None if sr.accepted_buckets == sent.len() => sent.to_vec(),
+        None => Vec::new(),
+    }
+}
+
+#[derive(Debug)]
 enum SyncError {
     UpgradeRequired(String),
     Permanent(String),
+    /// Protocol-level disagreement (e.g. HTTP 200 with a non-JSON body). Retrying the same
+    /// bytes will never succeed; classify as permanent so queued payloads don't loop forever.
+    Protocol(String),
     Transient,
+}
+
+/// A successful HTTP status with a body that does not even parse as the sync protocol's
+/// response shape is a protocol error, not a transient outage.
+fn classify_success_body(text: &str) -> std::result::Result<SyncResponse, SyncError> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| SyncError::Protocol("HTTP 200 with non-JSON body".to_string()))?;
+    if !value.is_object() {
+        return Err(SyncError::Protocol(
+            "HTTP 200 with non-object JSON body".to_string(),
+        ));
+    }
+    let mut has_protocol_field = false;
+    for key in [
+        "accepted_buckets",
+        "acknowledged_buckets",
+        "guardrail",
+        "family_salt",
+        "family_email_hmacs",
+        "unknown_account_policy",
+        "pending_command",
+    ] {
+        if value.get(key).is_some() {
+            has_protocol_field = true;
+            break;
+        }
+    }
+    if !has_protocol_field {
+        return Err(SyncError::Protocol(
+            "HTTP 200 with unrecognized response shape".to_string(),
+        ));
+    }
+    serde_json::from_value(value)
+        .map_err(|e| SyncError::Protocol(format!("HTTP 200 with incompatible sync response: {e}")))
 }
 
 fn send_raw_sync(
@@ -411,18 +517,25 @@ fn send_raw_sync(
 
     let status = resp.status();
     if status.as_u16() == 426 {
-        let msg = resp.text().unwrap_or_else(|_| "client version outdated".to_string());
+        let msg = resp
+            .text()
+            .unwrap_or_else(|_| "client version outdated".to_string());
         return Err(SyncError::UpgradeRequired(msg));
     }
     if status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429 {
         let msg = resp.text().unwrap_or_else(|_| status.to_string());
-        return Err(SyncError::Permanent(format!("HTTP {}: {msg}", status.as_u16())));
+        return Err(SyncError::Permanent(format!(
+            "HTTP {}: {msg}",
+            status.as_u16()
+        )));
     }
     if !status.is_success() {
         return Err(SyncError::Transient);
     }
-    resp.json::<SyncResponse>()
-        .map_err(|_| SyncError::Transient)
+    let body = resp
+        .text()
+        .map_err(|_| SyncError::Protocol("failed to read sync response body".to_string()))?;
+    classify_success_body(&body)
 }
 
 fn apply_sync_response(
@@ -467,6 +580,22 @@ fn apply_sync_response(
     Ok(())
 }
 
+/// Validates that a server-supplied redirect URL belongs to the configured server origin.
+/// A compromised or misconfigured server must not be able to send the one-time ticket (and the
+/// device's browser) to an arbitrary host.
+fn url_matches_server(url: &str, server_url: &str) -> bool {
+    let (Ok(candidate), Ok(configured)) =
+        (reqwest::Url::parse(url), reqwest::Url::parse(server_url))
+    else {
+        return false;
+    };
+    if candidate.origin() != configured.origin() {
+        return false;
+    }
+    // HTTPS only, except for explicitly allowed local loopback development origins.
+    require_https(url).is_ok()
+}
+
 /// Requests a 5-minute single-use signed login ticket URL from the server.
 pub fn request_open_url() -> Result<String> {
     let cfg = ClientConfig::load()?;
@@ -485,24 +614,188 @@ pub fn request_open_url() -> Result<String> {
         bail!("failed to create open ticket: {}", resp.status());
     }
     let v: serde_json::Value = resp.json()?;
-    v.get("url")
+    let ticket_url = v
+        .get("url")
         .and_then(|s| s.as_str())
-        .map(str::to_string)
-        .context("server response missing url")
+        .context("server response missing url")?;
+    if !url_matches_server(ticket_url, &cfg.server_url) {
+        bail!("server returned a login URL outside the configured origin");
+    }
+    Ok(ticket_url.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agyfd_core::types::ContextTier;
+
+    #[test]
+    fn test_url_matches_server_rejects_foreign_origins() {
+        assert!(url_matches_server(
+            "https://fam.example.com/api/v1/auth/redeem?ticket=abc",
+            "https://fam.example.com"
+        ));
+        assert!(url_matches_server(
+            "http://127.0.0.1:8787/api/v1/auth/redeem?ticket=abc",
+            "http://127.0.0.1:8787"
+        ));
+        // Attacker-controlled origin, credential exfiltration via the ticket query.
+        assert!(!url_matches_server(
+            "https://evil.example.com/api/v1/auth/redeem?ticket=abc",
+            "https://fam.example.com"
+        ));
+        // Plaintext downgrade on a non-loopback origin.
+        assert!(!url_matches_server(
+            "http://fam.example.com/api/v1/auth/redeem?ticket=abc",
+            "https://fam.example.com"
+        ));
+        assert!(!url_matches_server("not a url", "https://fam.example.com"));
+    }
+
+    fn bucket(ts: i64, model: &str) -> UsageBucket15m {
+        UsageBucket15m {
+            bucket_15m: ts,
+            model_id: model.to_string(),
+            context_tier: ContextTier::Standard,
+            turn_count: 1,
+            input_tokens: 10,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
+            output_tokens: 5,
+        }
+    }
+
+    fn response(ack: Option<Vec<AcknowledgedBucket>>, accepted: usize) -> SyncResponse {
+        SyncResponse {
+            accepted_buckets: accepted,
+            acknowledged_buckets: ack,
+            guardrail: None,
+            family_salt: None,
+            family_email_hmacs: None,
+            unknown_account_policy: None,
+            pending_command: None,
+        }
+    }
+
+    fn ack(ts: i64, model: &str, tier: &str) -> AcknowledgedBucket {
+        AcknowledgedBucket {
+            bucket_15m: ts,
+            model_id: model.to_string(),
+            context_tier: tier.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_queue_drop_policy() {
+        let now = 1_800_000_000;
+        assert_eq!(queue_drop_reason(0, now - 60, now), None);
+        assert_eq!(
+            queue_drop_reason(MAX_QUEUE_ATTEMPTS - 1, now - 60, now),
+            None
+        );
+        assert_eq!(
+            queue_drop_reason(MAX_QUEUE_ATTEMPTS, now - 60, now),
+            Some("max attempts exceeded")
+        );
+        assert_eq!(
+            queue_drop_reason(1, now - MAX_QUEUE_AGE_SECONDS - 1, now),
+            Some("expired")
+        );
+        // Unknown/clock-skewed creation timestamps are dropped rather than looping forever.
+        assert_eq!(queue_drop_reason(1, 0, now), Some("expired"));
+        assert_eq!(queue_drop_reason(1, now + 3600, now), None);
+    }
+
+    #[test]
+    fn test_classify_success_body_rejects_protocol_errors() {
+        let ok = r#"{"accepted_buckets": 2, "acknowledged_buckets": []}"#;
+        assert!(classify_success_body(ok).is_ok());
+        for bad in [
+            "<html>login</html>",
+            "",
+            "[]",
+            r#"{"unrelated": true}"#,
+            r#"{"accepted_buckets": "not-a-number"}"#,
+        ] {
+            assert!(
+                matches!(classify_success_body(bad), Err(SyncError::Protocol(_))),
+                "{bad} must be a protocol error, not transient"
+            );
+        }
+        // Legacy servers that only send the scalar still parse (ack semantics preserved).
+        let legacy = classify_success_body(r#"{"accepted_buckets": 2}"#).unwrap();
+        assert_eq!(legacy.accepted_buckets, 2);
+        assert!(legacy.acknowledged_buckets.is_none());
+        let acked = classify_success_body(
+            r#"{"acknowledged_buckets": [{"bucket_15m": 900, "model_id": "gemini", "context_tier": "standard"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(acked.acknowledged_buckets.unwrap().len(), 1);
+    }
 
     #[test]
     fn test_parse_join_uri() {
-        let (server, code) = parse_join_uri(
-            "agyfd://join?server=https%3A%2F%2Ffam.example.com%2F&code=abc123",
-        )
-        .unwrap();
+        let (server, code) =
+            parse_join_uri("agyfd://join?server=https%3A%2F%2Ffam.example.com%2F&code=abc123")
+                .unwrap();
         assert_eq!(server, "https://fam.example.com");
         assert_eq!(code, "abc123");
         assert!(parse_join_uri("https://example.com").is_err());
+    }
+
+    #[test]
+    fn test_confirmed_buckets_truncation() {
+        let sent = vec![
+            bucket(900, "gemini-4-neon"),
+            bucket(1800, "claude-sonnet-4-6"),
+        ];
+        // Server truncated the 500-bucket batch: only the first key is acknowledged.
+        let sr = response(Some(vec![ack(900, "gemini-4-neon", "standard")]), 1);
+        let confirmed = confirmed_buckets(&sent, &sr);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].model_id, "gemini-4-neon");
+        // An unknown/forged key must not clear anything.
+        assert!(
+            confirmed_buckets(
+                &sent,
+                &response(Some(vec![ack(900, "forged", "standard")]), 1)
+            )
+            .is_empty()
+        );
+        // Empty ACK list clears nothing, even when the legacy scalar claims success.
+        assert!(confirmed_buckets(&sent, &response(Some(vec![]), 2)).is_empty());
+    }
+
+    #[test]
+    fn test_confirmed_buckets_legacy_scalar() {
+        let sent = vec![
+            bucket(900, "gemini-4-neon"),
+            bucket(1800, "claude-sonnet-4-6"),
+        ];
+        // Legacy response with no acknowledged_buckets: only full-batch acceptance is safe.
+        assert_eq!(confirmed_buckets(&sent, &response(None, 2)).len(), 2);
+        assert!(confirmed_buckets(&sent, &response(None, 1)).is_empty());
+        assert!(confirmed_buckets(&[], &response(Some(vec![]), 0)).is_empty());
+    }
+
+    #[test]
+    fn test_clear_dirty_buckets_only_removes_confirmed_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ledger = LocalLedger::open(&dir.path().join("ledger.db")).unwrap();
+        let sent = vec![
+            bucket(900, "gemini-4-neon"),
+            bucket(1800, "claude-sonnet-4-6"),
+        ];
+        for b in &sent {
+            ledger.insert_dirty_for_tests(b.bucket_15m, &b.model_id);
+        }
+        let sr = response(Some(vec![ack(900, "gemini-4-neon", "standard")]), 1);
+        ledger
+            .clear_dirty_buckets(&confirmed_buckets(&sent, &sr))
+            .unwrap();
+        assert_eq!(ledger.queued_payload_count().unwrap(), 0);
+        let remaining = ledger.dirty_models_for_tests();
+        assert_eq!(remaining, vec!["claude-sonnet-4-6"]);
     }
 }
