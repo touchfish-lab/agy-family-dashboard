@@ -395,7 +395,7 @@ pub fn run_sync(dry_run: bool, skip_quota: bool) -> Result<SyncPayload> {
         }
     }
 
-    let _ = lock_file.unlock();
+    let _ = fs2::FileExt::unlock(&lock_file);
     Ok(payload)
 }
 

@@ -206,7 +206,7 @@ fn backup_crontab(existing: &str) -> Result<std::path::PathBuf> {
     let dir = crontab_backup_dir()?;
     // Nanosecond suffix avoids second-resolution filename collisions without overwriting.
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%f");
-    let path = dir.join(format!("crontab.{}.bak", stamp));
+    let path = dir.join(format!("crontab.{stamp}.bak"));
     if path.exists() {
         anyhow::bail!("crontab backup already exists: {}", path.display());
     }
@@ -482,7 +482,9 @@ mod tests {
     fn crontab_backup_is_private_and_verbatim() {
         // Point the data dir used by `dirs::data_local_dir` at a throwaway directory.
         let dir = tempfile::TempDir::new().unwrap();
-        std::env::set_var("XDG_DATA_HOME", dir.path());
+        // SAFETY: this single-threaded test sets XDG_DATA_HOME before any concurrent work,
+        // and restores it before returning.
+        unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
         let existing = "0 * * * * true\n# comment\n";
         let path = backup_crontab(existing).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), existing);
@@ -527,7 +529,8 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
         let _ = fs::remove_file(unrelated);
-        std::env::remove_var("XDG_DATA_HOME");
+        // SAFETY: matching the set_var above, with no concurrent readers of the env var.
+        unsafe { std::env::remove_var("XDG_DATA_HOME") };
     }
 
     #[test]

@@ -502,6 +502,7 @@ fn find_language_server_and_csrf() -> Option<(u32, String)> {
     None
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn parse_port_candidate(addr: &str, port_str: &str) -> Option<PortCandidate> {
     let port = port_str.trim().parse::<u16>().ok()?;
     let scope = bind_scope(addr)?;

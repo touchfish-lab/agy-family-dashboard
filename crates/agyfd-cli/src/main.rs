@@ -216,7 +216,7 @@ fn main() -> Result<()> {
             println!("Member:      {}", cfg.member_name);
             println!("Device:      {} ({})", cfg.device_name, cfg.device_id);
             println!("Server:      {}", cfg.server_url);
-            println!("Version:     {}", CLIENT_VERSION);
+            println!("Version:     {CLIENT_VERSION}");
             println!(
                 "Hooks:       {}",
                 if are_hooks_installed() {
@@ -225,7 +225,7 @@ fn main() -> Result<()> {
                     "inactive"
                 }
             );
-            println!("Dirty 15m:   {} bucket(s) pending", dirty);
+            println!("Dirty 15m:   {dirty} bucket(s) pending");
             println!(
                 "Sync queue:  {} queued payload(s), {} discarded by expiry/retry policy",
                 ledger.queued_payload_count()?,
